@@ -1,8 +1,8 @@
 # Thư mục Tài liệu Báo cáo & Onboarding P06 (`docs/`)
 
 **Module:** `P06 — Sales Intelligence & Autonomous Storytelling`  
-**Trạng thái:** `E01_RESEARCH_CLOSED_CHANGE — AWAITING_FINAL_GIT_CHECKPOINT` (`P06-E01` rút gọn `10` formal runs / `317` req + AI-assisted eval `COMPLETE` -> Decision **`CHANGE`**; `Human Blind / Calibration / Gold = PENDING`, `overall_gate_status = NOT_EVALUATED`, `NOT VALIDATED`; Next: `P06-E04`)  
-**Cập nhật lần cuối:** `2026-11-27`
+**Trạng thái:** `E01_CLOSED_CHANGE (p06-checkpoint-13-e01-final-signoff) -> E04-T01 FINAL TECH LEAD SIGN-OFF — APPROVED FOR T02 (SCHEMAS & CONTRACTS ONLY)` (`P06-E01` rút gọn `10` formal runs / `317` req + AI-assisted eval -> Decision **`CHANGE`**; `Human Blind / Calibration / Gold = PENDING`, `overall_gate_status = NOT_EVALUATED`, `NOT VALIDATED`; Hiện tại: `E04-T01 v1.2` đã khóa tài liệu & điều kiện cuối, sẵn sàng commit `T01`, chưa triển khai `T02`)
+**Cập nhật lần cuối:** `2026-12-01`
 
 ---
 
@@ -31,8 +31,15 @@ Các tài liệu trong `docs/` tuân theo hai lớp lưu trữ rõ ràng:
   - `01-...`: Tài liệu hướng dẫn cấu trúc thư mục, nhiệm vụ và luồng mã nguồn cho người mới (`01-p06-structure-and-mission-guide.md`).
   - `02-...`: Báo cáo đồng bộ định hướng `P06-OPEN-1..6`, kiến trúc 3 tầng LLM và kế hoạch triển khai `P06-E01` (`02-open-decisions-alignment-and-e01-plan.md`).
 - **Tài liệu riêng từng thí nghiệm (`docs/<EXPERIMENT_ID>/`):** Mọi báo cáo triển khai, benchmark và sign-off của từng thí nghiệm **bắt buộc** lưu trong thư mục riêng (`docs/E01/`, `docs/E02/`, `docs/E03/`, `docs/E04/`), đồng bộ với `notebooks/<EXPERIMENT_ID>/`, `reports/<EXPERIMENT_ID>/`, `reports/tables/<EXPERIMENT_ID>/` và `reports/figures/<EXPERIMENT_ID>/`:
-  - `docs/E01/03-...` .. `docs/E01/18-...`: Toàn bộ chuỗi triển khai, Pilot, Formal Benchmark & Final Sign-Off của `P06-E01`.
-  - `docs/E02/`, `docs/E03/`, `docs/E04/`: Đã chuẩn bị sẵn (`.gitkeep`) cho `P06-E02`, `P06-E03` và `P06-E04` (nhiệm vụ tiếp theo).
+  - `docs/E01/03-...` .. `docs/E01/18-...`: Toàn bộ chuỗi triển khai, Pilot, Formal Benchmark & Final Sign-Off của `P06-E01` *(giữ nguyên bất biến)*.
+  - `docs/E04/` (**Quy ước đánh số riêng cho `P06-E04` bám sát lộ trình `6` Phases / `15` Tasks `T01–T15`**):
+    - `01-p06-e04-architecture-and-experiment-spec.md`: Đặc tả kiến trúc & thực nghiệm `E04-T01` (`v1.1` — `E04-P1`).
+    - `02-e04-t01-completion-and-tech-lead-review-report.md`: Báo cáo hoàn thành, ma trận tu chỉnh `REV-01..07` & Tech Lead Review cho `E04-T01` (`E04-P1`).
+    - `03-...` *(dành riêng)*: Báo cáo triển khai contracts & core `E04-P1/P2` (`T02–T07`).
+    - `04-...` *(dành riêng)*: Báo cáo kiểm chứng ngoại tuyến (`Offline Verification Report` — `E04-P3/P4`: `T08–T11`, cổng xin `Live Approval`).
+    - `05-...` *(dành riêng)*: Báo cáo Pilot (`T12`, cổng `Pilot Review`) & Formal Multi-day Live Benchmark (`T13` — `E04-P5`).
+    - `06-...` *(dành riêng)*: Đánh giá độc lập (`T14`) & Báo cáo tổng kết nghiên cứu + Sign-Off `P06-E04` (`T15` — `E04-P6`).
+  - `docs/E02/`, `docs/E03/`: Đã chuẩn bị sẵn (`.gitkeep`) cho `P06-E02` và `P06-E03`.
 
 **Quy tắc cập nhật:** Khi sửa cấu trúc thư mục, thêm thí nghiệm hoặc hoàn tất một pha triển khai, phải cập nhật bảng mục lục bên dưới trong cùng đợt thay đổi và giữ nguyên nhãn trạng thái chuẩn (`CONFIRMED REQUIREMENT`, `SELECTED FOR PoC`, `PROPOSED`, `TO VALIDATE`, `VALIDATED`, `DEFERRED`, `NOT STARTED`, `IN RESEARCH`).
 
@@ -61,3 +68,12 @@ Các tài liệu trong `docs/` tuân theo hai lớp lưu trữ rõ ràng:
 | [E01/16-e01-t09-track2b-live-report.md](./E01/16-e01-t09-track2b-live-report.md) | **Báo cáo Thực thi & Phân tích Live Track 2B — Large Window Sensitivity (`P06-E01-T09`):** Thực thi `window_stress_12lag_3sku` (`lag=12`, `m=2`, `seed=42`, `gemini-3.5-flash-lite` Free Tier, `111/200` req, `0 USD`, `1` `HTTP 503`, `0` `HTTP 429`): `W=10` `36/36` (`actual_lag={12:36}`, `1` exact replay, `32.39%` lexical rep, `windowed_ngram3` nhảy `0.0131→0.2455`) vs `W=20` `MAX_CONSECUTIVE_ABORTS` (`0/36`, `11` `REPEATED_FACTS`), xuất `4` CSV + `7` tệp `human_eval/` (`PENDING`) | `COMPLETED` | `2026-11-27` | Tech Lead, Researcher, Reviewer |
 | [E01/17-e01-t09-combined-track2-research-analysis.md](./E01/17-e01-t09-combined-track2-research-analysis.md) | **Phân tích Tổng hợp Nghiên cứu Track 2 (`2A + 2B`) & Kế hoạch Chuẩn bị Đóng `P06-E01` (`24` mục):** Hợp nhất `182` API requests live (`0 USD`), phân tích quan hệ `W < actual_lag` vs `W >= actual_lag`, đối chiếu Mock vs Live, tổng hợp Track 1 + Track 2 và **`12` đính chính truy vết (§24)** | `COMPLETED` *(đã đính chính theo review)* | `2026-11-27` | Tech Lead, Researcher, Reviewer |
 | [E01/18-e01-t09-final-research-report-and-signoff.md](./E01/18-e01-t09-final-research-report-and-signoff.md) | **Tổng kết Nhiệm vụ Cuối, Index Deliverables & Sign-Off `P06-E01` (`CHANGE`):** Import ZIP đánh giá Track 2 (`6` CSV SHA-256), index [`reports/E01/p06_e01_research_report.md`](../reports/E01/p06_e01_research_report.md) + [`notebooks/E01/06_e01_results_analysis.ipynb`](../notebooks/E01/06_e01_results_analysis.ipynb) + `12` tables + `8` figures, chốt `CHANGE` (`Human/Gold PENDING`, `NOT VALIDATED`), bàn giao `E04` & chuẩn bị Git checkpoint | `CLOSED (CHANGE)` *(`AWAITING_FINAL_GIT_CHECKPOINT`)* | `2026-11-27` | Tech Lead, Researcher, Reviewer |
+
+---
+
+## 4. Mục lục tài liệu `P06-E04` (`docs/E04/`)
+
+| Tài liệu | Tiêu đề & Nội dung | Trạng thái | Ngày | Đối tượng đọc |
+| :--- | :--- | :---: | :---: | :--- |
+| [E04/01-p06-e04-architecture-and-experiment-spec.md](./E04/01-p06-e04-architecture-and-experiment-spec.md) | **Đặc tả Kiến trúc & Thực nghiệm `P06-E04` (`E04-T01 v1.2 Final Lock` — 14 Mục Chuẩn Methodology):** Two-Tier Replan Deny-by-Default (`REV-02`), `BlockedTopicRegistry` `6`-chiều + Stall Escape (`REV-03`), `TurnBudgetManager` + Dual Deadlines (`REV-04`), khôi phục `OD-E04-01..04` (`OD-E04-02` = Conditional Fallback Refresh), Multi-day Live Strategy (`DR-P06-018`: `<=400/ngày`, Pilot `<=40`, `2,000` provisional estimate) & `6` Phases / `15` Tasks `T01–T15`, configurable research defaults (`C1/C2/C1_ablation/Planner`), `12 SHG + 4 SMG`, bàn giao `T02` & backlog `T05/T06/T09/T10` | **`E04-T01 FINAL TECH LEAD SIGN-OFF — APPROVED FOR T02 (SCHEMAS & CONTRACTS ONLY)`** *(`NOT VALIDATED`)* | `2026-12-01` | Tech Lead, Reviewer, Coding Agents |
+| [E04/02-e04-t01-completion-and-tech-lead-review-report.md](./E04/02-e04-t01-completion-and-tech-lead-review-report.md) | **Báo cáo Hoàn thành `E04-T01` & Hồ sơ Final Tech Lead Sign-Off (`v1.2`):** Bảo lưu `F-T01-01..10`, ma trận `REV-01..07`, mã quyết định `OD-E04-01..04` + Multi-day Benchmark, locked configurable research defaults, yêu cầu `T02`, backlog `T05/T06/T09/T10`, kết quả Reviewer & checklist `READY_FOR_T01_COMMIT` | **`E04-T01 FINAL TECH LEAD SIGN-OFF — APPROVED FOR T02 (SCHEMAS & CONTRACTS ONLY)`** | `2026-12-01` | Tech Lead, Reviewer |
