@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from p06.adapters.interfaces import (
     CandidateVerificationResult,
@@ -37,6 +37,13 @@ from p06.adapters.interfaces import (
 from p06.memory.repetition_detector import RepetitionCheckResult, RepetitionDetector, StrictUnitScore
 from p06.providers.base import LLMProvider, ProviderTelemetry, StrictNonNegFloat
 from p06.schemas.candidate import SpeechCandidate
+from p06.schemas.primitives import OptionalStrictNonNegFloat
+from p06.schemas.resilience import (
+    BlockedTopicDelta,
+    DegradationSignal,
+    StoryReplanProposal,
+    VerificationProvenanceRecord,
+)
 from p06.schemas.state import AgentState
 from p06.schemas.story import (
     MAX_CHUNK_DURATION_SEC,
@@ -183,6 +190,10 @@ class AgentTurnResult(BaseModel):
         p05_decisions: Lịch sử đầy đủ các quyết định P05 trong lượt.
         non_retryable_failure: Lý do lỗi không thể retry (nếu xảy ra trong lượt).
         excluded_topic_ids: Danh sách `topic_id` bị loại tạm trong lượt do `SWITCH_TOPIC`.
+        graph_execution_latency_ms: Tổng thời gian đồng hồ tường cấp lượt (`per-turn wall-clock`, §10.1 #4),
+            tách biệt với `invocation_compute_latency_ms` (trừ pacing) và `RunEvidence.wall_clock_elapsed_ms` (cấp phiên).
+        invocation_compute_latency_ms: Độ trễ thực thi cấp lượt không tính `pacing_sleep_ms`.
+        retry_rewrite_replan_overhead_ms: Tổng chi phí thời gian phát sinh từ retry/rewrite/replan trong lượt.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
@@ -200,3 +211,112 @@ class AgentTurnResult(BaseModel):
     p05_decisions: tuple[P05AttemptTrace, ...] = ()
     non_retryable_failure: OptionalNonBlankStr = None
     excluded_topic_ids: tuple[NonBlankStr, ...] = ()
+    # Các trường mở rộng cấp lượt cho E04 giữ mặc định None/rỗng để bảo toàn tương thích E01.
+    graph_execution_latency_ms: OptionalStrictNonNegFloat = None
+    invocation_compute_latency_ms: OptionalStrictNonNegFloat = None
+    retry_rewrite_replan_overhead_ms: OptionalStrictNonNegFloat = None
+    blocked_topic_delta: Optional[BlockedTopicDelta] = None
+    advisory_proposals: tuple[StoryReplanProposal, ...] = ()
+    degradation_signals: tuple[DegradationSignal, ...] = ()
+    verification_provenance: Optional[VerificationProvenanceRecord] = None
+
+    @model_validator(mode="after")
+    def validate_e04_turn_result_consistency(self) -> AgentTurnResult:
+        """Kiểm định tính nhất quán scope và độ trễ của các trường E04 với `final_state`."""
+        if (
+            self.invocation_compute_latency_ms is not None
+            and self.graph_execution_latency_ms is not None
+            and self.invocation_compute_latency_ms > self.graph_execution_latency_ms + 1e-6
+        ):
+            raise ValueError(
+                f"invocation_compute_latency_ms ({self.invocation_compute_latency_ms}) không được vượt quá "
+                f"graph_execution_latency_ms ({self.graph_execution_latency_ms})."
+            )
+        if (
+            self.retry_rewrite_replan_overhead_ms is not None
+            and self.invocation_compute_latency_ms is not None
+            and self.retry_rewrite_replan_overhead_ms > self.invocation_compute_latency_ms + 1e-6
+        ):
+            raise ValueError(
+                f"retry_rewrite_replan_overhead_ms ({self.retry_rewrite_replan_overhead_ms}) không được vượt quá "
+                f"invocation_compute_latency_ms ({self.invocation_compute_latency_ms})."
+            )
+
+        state = self.final_state
+        pinned_set = set(state.story_plan.pinned_sku_ids)
+
+        if self.blocked_topic_delta is not None:
+            delta = self.blocked_topic_delta
+            if (
+                delta.tenant_id != state.tenant_id
+                or delta.session_id != state.session_id
+                or delta.plan_id != state.story_plan.plan_id
+            ):
+                raise ValueError(
+                    "blocked_topic_delta không khớp (tenant_id, session_id, plan_id) với final_state."
+                )
+            if delta.plan_revision is not None and delta.plan_revision != state.story_plan.plan_revision:
+                raise ValueError(
+                    "blocked_topic_delta.plan_revision không khớp với final_state.story_plan.plan_revision."
+                )
+
+        for proposal in self.advisory_proposals:
+            if (
+                proposal.tenant_id != state.tenant_id
+                or proposal.session_id != state.session_id
+                or proposal.plan_id != state.story_plan.plan_id
+                or proposal.base_plan_revision != state.story_plan.plan_revision
+            ):
+                raise ValueError(
+                    f"AgentTurnResult.advisory_proposals '{proposal.proposal_id}' lệch scope hoặc revision với final_state."
+                )
+            if proposal.active_sku_id not in pinned_set:
+                raise ValueError(
+                    f"AgentTurnResult.advisory_proposals '{proposal.proposal_id}' chứa SKU ngoài pinned_sku_ids."
+                )
+
+        for signal in self.degradation_signals:
+            if (
+                signal.tenant_id != state.tenant_id
+                or signal.session_id != state.session_id
+                or signal.plan_id != state.story_plan.plan_id
+            ):
+                raise ValueError(
+                    f"AgentTurnResult.degradation_signals '{signal.signal_id}' lệch scope với final_state."
+                )
+            if signal.active_sku_id not in pinned_set:
+                raise ValueError(
+                    f"AgentTurnResult.degradation_signals '{signal.signal_id}' chứa SKU ngoài pinned_sku_ids."
+                )
+
+        if self.verification_provenance is not None:
+            prov = self.verification_provenance
+            if (
+                prov.tenant_id != state.tenant_id
+                or prov.session_id != state.session_id
+                or prov.session_epoch != state.session_epoch
+                or prov.plan_id != state.story_plan.plan_id
+                or prov.plan_revision != state.story_plan.plan_revision
+            ):
+                raise ValueError(
+                    "AgentTurnResult.verification_provenance lệch binding ngữ cảnh với final_state."
+                )
+            if prov.sku_id != state.active_sku_id:
+                raise ValueError(
+                    f"verification_provenance.sku_id='{prov.sku_id}' không khớp với active_sku_id='{state.active_sku_id}'."
+                )
+            if state.verified_candidate is not None:
+                if prov.candidate_id != state.verified_candidate.candidate_id:
+                    raise ValueError(
+                        f"verification_provenance.candidate_id='{prov.candidate_id}' không khớp với "
+                        f"verified_candidate.candidate_id='{state.verified_candidate.candidate_id}'."
+                    )
+                if (
+                    prov.p05_gate_decision_id is not None
+                    and prov.p05_gate_decision_id != state.verified_candidate.verified_by_gate_decision_id
+                ):
+                    raise ValueError(
+                        "verification_provenance.p05_gate_decision_id không khớp với "
+                        "verified_candidate.verified_by_gate_decision_id."
+                    )
+        return self
