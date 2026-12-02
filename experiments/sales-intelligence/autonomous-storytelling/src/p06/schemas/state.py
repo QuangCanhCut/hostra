@@ -36,6 +36,12 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_
 
 from p06.schemas.candidate import CandidateVerificationStatus, SpeechCandidate
 from p06.schemas.events import PlaybackCompleted, StoryCheckpoint
+from p06.schemas.resilience import (
+    BlockedTopicRegistrySnapshot,
+    DegradationSignal,
+    StoryReplanProposal,
+    TurnBudgetState,
+)
 from p06.schemas.story import (
     CONTRACT_VERSION,
     ContractVersion,
@@ -264,6 +270,11 @@ class AgentState(BaseModel):
     rewrite_budget: RewriteBudgetState = Field(default_factory=RewriteBudgetState)
     turn_outcome: AgentTurnOutcome = AgentTurnOutcome.IN_PROGRESS
     node_trace: list[NonBlankStr] = Field(default_factory=list)
+    # Các trường mở rộng E04 giữ None/rỗng mặc định để tương thích hoàn toàn với payload E01 (REV-04.3).
+    blocked_topics_snapshot: Optional[BlockedTopicRegistrySnapshot] = None
+    turn_budget: Optional[TurnBudgetState] = None
+    advisory_proposals: tuple[StoryReplanProposal, ...] = ()
+    degradation_signals: tuple[DegradationSignal, ...] = ()
 
     @model_validator(mode="after")
     def validate_agent_state_invariants(self) -> AgentState:
@@ -417,7 +428,88 @@ class AgentState(BaseModel):
                     "turn_outcome=SAFE_ABORT_NO_CANDIDATE bắt buộc verified_candidate phải là None."
                 )
 
+        # 8. Ràng buộc E04: cô lập scope, bất biến blocked != completed (SHG-11) và effective_R.
+        pinned_set = set(self.story_plan.pinned_sku_ids)
+        if self.blocked_topics_snapshot is not None:
+            snap = self.blocked_topics_snapshot
+            if (
+                snap.tenant_id != self.tenant_id
+                or snap.session_id != self.session_id
+                or snap.plan_id != self.story_plan.plan_id
+            ):
+                raise ValueError(
+                    "blocked_topics_snapshot không khớp (tenant_id, session_id, plan_id) với AgentState."
+                )
+            if snap.plan_revision is not None and snap.plan_revision != self.story_plan.plan_revision:
+                raise ValueError(
+                    f"blocked_topics_snapshot.plan_revision ({snap.plan_revision}) không khớp với "
+                    f"story_plan.plan_revision ({self.story_plan.plan_revision})."
+                )
+            for entry in snap.entries:
+                key = entry.block_key
+                if key.sku_id not in pinned_set:
+                    raise ValueError(
+                        f"blocked_topics_snapshot chứa sku_id='{key.sku_id}' không thuộc pinned_sku_ids."
+                    )
+                if key.topic_id not in all_topic_ids:
+                    raise ValueError(
+                        f"blocked_topics_snapshot chứa topic_id='{key.topic_id}' không thuộc story_plan."
+                    )
+                if (
+                    key.plan_revision == self.story_plan.plan_revision
+                    and key.topic_id in self.completed_topic_ids
+                ):
+                    raise ValueError(
+                        f"Chủ đề '{key.topic_id}' không được đồng thời nằm trong blocked_topics_snapshot "
+                        "và completed_topic_ids (SHG-11: blocked != completed)."
+                    )
+
+        if self.turn_budget is not None:
+            self.turn_budget.validate_against_policy(self.story_plan.replan_policy)
+
+        for proposal in self.advisory_proposals:
+            if (
+                proposal.tenant_id != self.tenant_id
+                or proposal.session_id != self.session_id
+                or proposal.plan_id != self.story_plan.plan_id
+                or proposal.base_plan_revision != self.story_plan.plan_revision
+            ):
+                raise ValueError(
+                    f"advisory_proposals chứa '{proposal.proposal_id}' lệch (tenant_id, session_id, plan_id, plan_revision)."
+                )
+            if proposal.active_sku_id not in pinned_set:
+                raise ValueError(
+                    f"advisory_proposals '{proposal.proposal_id}' tham chiếu sku '{proposal.active_sku_id}' "
+                    "không thuộc pinned_sku_ids."
+                )
+
+        for signal in self.degradation_signals:
+            if (
+                signal.tenant_id != self.tenant_id
+                or signal.session_id != self.session_id
+                or signal.plan_id != self.story_plan.plan_id
+            ):
+                raise ValueError(
+                    f"degradation_signals chứa '{signal.signal_id}' lệch (tenant_id, session_id, plan_id)."
+                )
+            if signal.active_sku_id not in pinned_set:
+                raise ValueError(
+                    f"degradation_signals '{signal.signal_id}' tham chiếu sku '{signal.active_sku_id}' "
+                    "không thuộc pinned_sku_ids."
+                )
+
         return self
+
+    def effective_blocked_topics_snapshot(self) -> BlockedTopicRegistrySnapshot:
+        """Trả về snapshot blocked topics hiện hữu hoặc snapshot rỗng đúng scope (khởi tạo an toàn cho E01)."""
+        if self.blocked_topics_snapshot is not None:
+            return self.blocked_topics_snapshot
+        return BlockedTopicRegistrySnapshot(
+            tenant_id=self.tenant_id,
+            session_id=self.session_id,
+            plan_id=self.story_plan.plan_id,
+            plan_revision=self.story_plan.plan_revision,
+        )
 
     def validated_update(self, **changes: Any) -> AgentState:
         """Tạo bản sao `AgentState` mới có kiểm định toàn vẹn thay cho `model_copy(update=...)`.

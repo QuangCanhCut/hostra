@@ -27,7 +27,6 @@
 from __future__ import annotations
 
 import json
-import math
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Annotated, Any, Callable, Final, Generic, Optional, TypeVar
@@ -44,6 +43,14 @@ from pydantic import (
     model_validator,
 )
 
+from p06.schemas.primitives import (
+    OptionalStrictNonNegFloat,
+    StrictNonNegFloat,
+    StrictPositiveFloat,
+    _validate_strict_non_neg_float,
+    _validate_strict_positive_float,
+)
+from p06.schemas.resilience import CallRole
 from p06.schemas.story import (
     NonBlankStr,
     OptionalNonBlankStr,
@@ -66,37 +73,32 @@ _SAFE_TOKEN_COUNT_SAMPLING_KEYS: Final[frozenset[str]] = frozenset(
 OutputT = TypeVar("OutputT", bound=BaseModel)
 
 
-def _validate_strict_non_neg_float(value: Any) -> float:
-    """Kiểm định số thực không âm nghiêm ngặt: từ chối `bool`, `str` và `nan`/`inf`.
-
-    Lý do kỹ thuật: Trong Python, `bool` kế thừa `int` nên cần chặn tường minh để
-    `True`/`False` không bị ép kiểu ngầm thành `1.0`/`0.0` ms.
-
-    Args:
-        value: Giá trị số thực đầu vào (ví dụ `latency_ms`).
-
-    Returns:
-        float: Giá trị số thực hữu hạn.
-
-    Raises:
-        ValueError: Nếu giá trị là `bool`, không phải `int`/`float`, hoặc không hữu hạn.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def validate_provider_call_latency_consistency(
+    *,
+    latency_ms: float,
+    pacing_sleep_ms: Optional[float],
+    provider_call_excluding_pacing_ms: Optional[float],
+) -> None:
+    """Kiểm định tính nhất quán giữa tổng độ trễ gọi provider, thời gian pacing và phần trừ pacing."""
+    if pacing_sleep_ms is not None and pacing_sleep_ms > latency_ms + 1e-6:
         raise ValueError(
-            f"Giá trị số thực phải là int hoặc float thuần túy, nhận được {type(value).__name__}."
+            f"pacing_sleep_ms ({pacing_sleep_ms}) không được vượt quá latency_ms ({latency_ms})."
         )
-    numeric = float(value)
-    if not math.isfinite(numeric):
-        raise ValueError("Giá trị số thực bắt buộc phải hữu hạn.")
-    return numeric
-
-
-def _validate_strict_positive_float(value: Any) -> float:
-    """Kiểm định số thực dương hữu hạn (`> 0.0`): từ chối `bool`, `str` và `nan`/`inf`."""
-    numeric = _validate_strict_non_neg_float(value)
-    if numeric <= 0.0:
-        raise ValueError("Giá trị số thực bắt buộc phải dương (> 0.0).")
-    return numeric
+    if (
+        provider_call_excluding_pacing_ms is not None
+        and provider_call_excluding_pacing_ms > latency_ms + 1e-6
+    ):
+        raise ValueError(
+            f"provider_call_excluding_pacing_ms ({provider_call_excluding_pacing_ms}) "
+            f"không được vượt quá latency_ms ({latency_ms})."
+        )
+    if pacing_sleep_ms is not None and provider_call_excluding_pacing_ms is not None:
+        expected_excluding = max(0.0, latency_ms - pacing_sleep_ms)
+        if abs(provider_call_excluding_pacing_ms - expected_excluding) > 1e-3:
+            raise ValueError(
+                f"provider_call_excluding_pacing_ms ({provider_call_excluding_pacing_ms}) "
+                f"không nhất quán với latency_ms - pacing_sleep_ms ({expected_excluding})."
+            )
 
 
 def _validate_optional_temperature(value: Any) -> Optional[float]:
@@ -156,16 +158,6 @@ def _contains_sensitive_sampling_key(mapping: dict[str, Any]) -> Optional[str]:
     return None
 
 
-StrictNonNegFloat = Annotated[
-    float,
-    BeforeValidator(_validate_strict_non_neg_float),
-    Field(ge=0.0),
-]
-StrictPositiveFloat = Annotated[
-    float,
-    BeforeValidator(_validate_strict_positive_float),
-    Field(gt=0.0),
-]
 OptionalTemperature = Annotated[Optional[float], BeforeValidator(_validate_optional_temperature)]
 
 
@@ -221,7 +213,7 @@ class ProviderTelemetry(BaseModel):
         prompt_version: Phiên bản template prompt gắn với lượt gọi.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     provider_name: NonBlankStr
     model_id: NonBlankStr
@@ -238,6 +230,14 @@ class ProviderTelemetry(BaseModel):
     context_window: Optional[StrictPositiveInt] = None
     sampling_params: dict[str, Any] = Field(default_factory=dict)
     prompt_version: OptionalNonBlankStr = None
+    # Các trường telemetry E04 giữ None / UNKNOWN cho bản ghi lịch sử chưa đo (R5, REV-04.3).
+    call_seq_id: Optional[StrictNonNegInt] = None
+    pacing_sleep_ms: OptionalStrictNonNegFloat = None
+    provider_call_excluding_pacing_ms: OptionalStrictNonNegFloat = None
+    is_injected_fault: Optional[StrictBool] = None
+    is_actual_http_request: Optional[StrictBool] = None
+    late_result_discarded: Optional[StrictBool] = None
+    call_role: CallRole = CallRole.UNKNOWN
 
     @field_validator("sampling_params")
     @classmethod
@@ -287,6 +287,12 @@ class ProviderTelemetry(BaseModel):
                     "Khi token_usage_source=UNAVAILABLE, input_tokens và output_tokens "
                     "bắt buộc phải là None (tuyệt đối không bịa giá trị 0)."
                 )
+
+        validate_provider_call_latency_consistency(
+            latency_ms=self.latency_ms,
+            pacing_sleep_ms=self.pacing_sleep_ms,
+            provider_call_excluding_pacing_ms=self.provider_call_excluding_pacing_ms,
+        )
         return self
 
 

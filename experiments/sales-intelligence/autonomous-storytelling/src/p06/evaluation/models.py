@@ -28,7 +28,14 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
-from p06.providers.base import StrictNonNegFloat
+from p06.providers.base import StrictNonNegFloat, validate_provider_call_latency_consistency
+from p06.schemas.primitives import OptionalStrictNonNegFloat
+from p06.schemas.resilience import (
+    CallRole,
+    DegradationType,
+    PartialMeasuredTokens,
+    VerificationProvenanceRecord,
+)
 from p06.schemas.story import (
     NonBlankStr,
     OptionalNonBlankStr,
@@ -169,7 +176,13 @@ class PlaybackEventRecord(BaseModel):
 
 
 class GraphTraceRecord(BaseModel):
-    """Bản ghi dấu vết chi tiết một lượt thực thi của Agent hoặc Baseline."""
+    """Bản ghi dấu vết chi tiết một lượt thực thi của Agent hoặc Baseline.
+
+    Phân tách đồng hồ (§10.1): `graph_execution_latency_ms` là tổng thời gian đồng hồ tường
+    cấp lượt (`per-turn wall-clock`, gồm cả pacing/backoff/blocking I/O), tách biệt với phần
+    tính toán trừ pacing `invocation_compute_latency_ms` và tuyệt đối không nhầm với tổng
+    thời gian cấp phiên `RunEvidence.wall_clock_elapsed_ms`.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
@@ -196,6 +209,15 @@ class GraphTraceRecord(BaseModel):
     covered_claim_ids: tuple[NonBlankStr, ...] = ()
     candidate_id: OptionalNonBlankStr = None
     chunk_id: OptionalNonBlankStr = None
+    # Các trường telemetry và truy vết E04 giữ None cho bản ghi lịch sử E01 (REV-04.3).
+    graph_execution_latency_ms: OptionalStrictNonNegFloat = None
+    invocation_compute_latency_ms: OptionalStrictNonNegFloat = None
+    retry_rewrite_replan_overhead_ms: OptionalStrictNonNegFloat = None
+    transient_retries_used: Optional[StrictNonNegInt] = None
+    replans_used: Optional[StrictNonNegInt] = None
+    logical_calls_used: Optional[StrictNonNegInt] = None
+    degradation_type: Optional[DegradationType] = None
+    verification_provenance: Optional[VerificationProvenanceRecord] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -210,6 +232,41 @@ class GraphTraceRecord(BaseModel):
                     copied[key] = copy.deepcopy(copied[key])
             return copied
         return data
+
+    @model_validator(mode="after")
+    def validate_e04_trace_consistency(self) -> GraphTraceRecord:
+        """Kiểm định tính nhất quán độ trễ turn và liên kết provenance khi được cung cấp."""
+        if (
+            self.invocation_compute_latency_ms is not None
+            and self.graph_execution_latency_ms is not None
+            and self.invocation_compute_latency_ms > self.graph_execution_latency_ms + 1e-6
+        ):
+            raise ValueError(
+                f"invocation_compute_latency_ms ({self.invocation_compute_latency_ms}) không được vượt quá "
+                f"graph_execution_latency_ms ({self.graph_execution_latency_ms})."
+            )
+        if (
+            self.retry_rewrite_replan_overhead_ms is not None
+            and self.invocation_compute_latency_ms is not None
+            and self.retry_rewrite_replan_overhead_ms > self.invocation_compute_latency_ms + 1e-6
+        ):
+            raise ValueError(
+                f"retry_rewrite_replan_overhead_ms ({self.retry_rewrite_replan_overhead_ms}) không được vượt quá "
+                f"invocation_compute_latency_ms ({self.invocation_compute_latency_ms})."
+            )
+        if self.verification_provenance is not None:
+            if self.verification_provenance.sku_id != self.active_sku_id:
+                raise ValueError(
+                    "verification_provenance.sku_id không khớp với GraphTraceRecord.active_sku_id."
+                )
+            if (
+                self.candidate_id is not None
+                and self.verification_provenance.candidate_id != self.candidate_id
+            ):
+                raise ValueError(
+                    "verification_provenance.candidate_id không khớp với GraphTraceRecord.candidate_id."
+                )
+        return self
 
 
 def is_clean_termination_boundary_trace(trace: GraphTraceRecord) -> bool:
@@ -251,6 +308,24 @@ class ProviderCallRecord(BaseModel):
     is_wasted: StrictBool = False
     error_type: OptionalNonBlankStr = None
     error_message: OptionalNonBlankStr = None
+    # Các trường telemetry E04 giữ None / UNKNOWN cho bản ghi lịch sử chưa đo (R5, REV-04.3).
+    call_seq_id: Optional[StrictNonNegInt] = None
+    pacing_sleep_ms: OptionalStrictNonNegFloat = None
+    provider_call_excluding_pacing_ms: OptionalStrictNonNegFloat = None
+    is_injected_fault: Optional[StrictBool] = None
+    is_actual_http_request: Optional[StrictBool] = None
+    late_result_discarded: Optional[StrictBool] = None
+    call_role: CallRole = CallRole.UNKNOWN
+
+    @model_validator(mode="after")
+    def validate_call_latency_consistency(self) -> ProviderCallRecord:
+        """Kiểm định tính nhất quán giữa `latency_ms`, `pacing_sleep_ms` và phần trừ pacing."""
+        validate_provider_call_latency_consistency(
+            latency_ms=self.latency_ms,
+            pacing_sleep_ms=self.pacing_sleep_ms,
+            provider_call_excluding_pacing_ms=self.provider_call_excluding_pacing_ms,
+        )
+        return self
 
 
 class ErrorRecord(BaseModel):
@@ -285,7 +360,12 @@ class GoldFactualLabel(BaseModel):
 
 
 class RunEvidence(BaseModel):
-    """Tập hợp bằng chứng thô đầy đủ của một lần chạy thí nghiệm phục vụ tính metric độc lập."""
+    """Tập hợp bằng chứng thô đầy đủ của một lần chạy thí nghiệm phục vụ tính metric độc lập.
+
+    Phân tách đồng hồ (§10.1): `wall_clock_elapsed_ms` là tổng thời gian đồng hồ tường cấp
+    phiên (`per-session wall-clock`, `session_end - session_start`), tách biệt hoàn toàn với
+    độ trễ đồng hồ tường cấp lượt `GraphTraceRecord.graph_execution_latency_ms`.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
@@ -301,6 +381,10 @@ class RunEvidence(BaseModel):
     total_measured_processing_ms: StrictNonNegFloat = 0.0
     simulated_elapsed_sec: StrictNonNegFloat = 0.0
     target_duration_sec: StrictNonNegFloat = 600.0
+    # Các trường tổng hợp E04 ở mức phiên giữ None cho các bản chạy E01 lịch sử.
+    wall_clock_elapsed_ms: OptionalStrictNonNegFloat = None
+    retry_rewrite_replan_overhead_ms: OptionalStrictNonNegFloat = None
+    partial_measured_tokens: Optional[PartialMeasuredTokens] = None
 
     @model_validator(mode="before")
     @classmethod

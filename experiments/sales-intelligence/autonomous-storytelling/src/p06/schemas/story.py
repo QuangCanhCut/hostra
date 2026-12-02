@@ -23,121 +23,39 @@
 from __future__ import annotations
 
 import copy
-import math
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Annotated, Any, Final, Literal, Optional
+from typing import Final, Optional
 
 from pydantic import (
     BaseModel,
-    BeforeValidator,
     ConfigDict,
     Field,
     StrictBool,
-    StrictInt,
-    StringConstraints,
     field_validator,
     model_validator,
 )
 
-# Phiên bản hợp đồng mock cho giai đoạn PoC Stage 03 trước khi đóng băng packages/contracts/ (P06-OPEN-5).
-CONTRACT_VERSION: Final[str] = "p06-mock-v0.1"
-ContractVersion = Literal["p06-mock-v0.1"]
+from p06.schemas.primitives import (
+    CONTRACT_VERSION,
+    MAX_ARC_DURATION_SEC,
+    MAX_CHUNK_DURATION_SEC,
+    ContractVersion,
+    NonBlankStr,
+    OptionalNonBlankStr,
+    StrictArcDurationSec,
+    StrictDurationSec,
+    StrictFalse,
+    StrictNonNegInt,
+    StrictPositiveDurationMs,
+    StrictPositiveInt,
+    StrictPositivePriceVnd,
+)
+from p06.schemas.resilience import ReplanFlexibilityPolicy
 
 # Giới hạn số lượng SKU ghim trong một phiên: tối thiểu 1 cho unit test W0 và tối đa 5 theo ACR-002.
 MIN_PINNED_SKUS: Final[int] = 1
 MAX_PINNED_SKUS: Final[int] = 5
-
-# Chặn độ dài ước lượng một chunk <= 30s để giữ nhịp live tự nhiên và đảm bảo điểm ngắt khi có comment.
-MAX_CHUNK_DURATION_SEC: Final[float] = 30.0
-
-# Chặn thời lượng mục tiêu một StoryArc <= 3600s (1 giờ) nhằm tránh cấu hình bất thường ở cấp PoC.
-MAX_ARC_DURATION_SEC: Final[int] = 3600
-
-
-def _validate_optional_non_blank_str(value: Any) -> Optional[str]:
-    """Kiểm định chuỗi tùy chọn: giữ nguyên `None`, cắt khoảng trắng và cấm chuỗi rỗng.
-
-    Args:
-        value: Giá trị đầu vào cho trường chuỗi tùy chọn.
-
-    Returns:
-        Optional[str]: `None` hoặc chuỗi đã `strip()` khác rỗng.
-
-    Raises:
-        ValueError: Nếu giá trị không phải `str`/`None` hoặc sau khi `strip()` bị rỗng.
-    """
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ValueError(
-            f"Giá trị chuỗi tùy chọn phải là str hoặc None, nhận được {type(value).__name__}."
-        )
-    cleaned = value.strip()
-    if not cleaned:
-        raise ValueError("Chuỗi tùy chọn không được rỗng hoặc chỉ chứa khoảng trắng.")
-    return cleaned
-
-
-def _validate_strict_duration_sec(value: Any) -> float:
-    """Kiểm định thời lượng giây nghiêm ngặt: chỉ nhận `int`/`float` hữu hạn, từ chối `bool` và `str`.
-
-    Lý do kỹ thuật: Trong Python, `bool` là lớp con của `int` nên `isinstance(True, int)` là `True`;
-    cần chặn tường minh để tránh `True` bị ép kiểu thành `1.0` giây.
-
-    Args:
-        value: Giá trị thời lượng đầu vào.
-
-    Returns:
-        float: Giá trị thời lượng dạng số thực hữu hạn.
-
-    Raises:
-        ValueError: Nếu giá trị là `bool`, không phải `int`/`float`, hoặc không hữu hạn (`nan`/`inf`).
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(
-            f"Thời lượng (giây) phải là int hoặc float thuần túy, nhận được {type(value).__name__}."
-        )
-    numeric = float(value)
-    if not math.isfinite(numeric):
-        raise ValueError("Thời lượng (giây) phải là số hữu hạn.")
-    return numeric
-
-
-def _validate_strict_false(value: Any) -> Literal[False]:
-    """Bảo đảm giá trị là boolean `False` thuần túy, từ chối `0`, `'false'` và `True`.
-
-    Lý do kỹ thuật: Pydantic `Literal[False]` mặc định có thể ép kiểu `0` thành `False`
-    ở chế độ non-strict; validator này khóa chặt mọi ép kiểu ngầm cho cờ thẩm quyền.
-
-    Args:
-        value: Giá trị đầu vào cho cờ thẩm quyền luôn phải là `False`.
-
-    Returns:
-        Literal[False]: Giá trị `False` hợp lệ.
-
-    Raises:
-        ValueError: Nếu `value is not False`.
-    """
-    if value is not False:
-        raise ValueError("Cờ thẩm quyền bắt buộc phải là boolean False thuần túy.")
-    return False
-
-
-# Các kiểu dữ liệu nghiêm ngặt dùng chung toàn module P06 (ngăn ép kiểu ngầm và chuỗi toàn khoảng trắng).
-NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-OptionalNonBlankStr = Annotated[Optional[str], BeforeValidator(_validate_optional_non_blank_str)]
-StrictPositiveInt = Annotated[StrictInt, Field(ge=1)]
-StrictNonNegInt = Annotated[StrictInt, Field(ge=0)]
-StrictPositivePriceVnd = Annotated[StrictInt, Field(gt=0)]
-StrictPositiveDurationMs = Annotated[StrictInt, Field(gt=0)]
-StrictDurationSec = Annotated[
-    float,
-    BeforeValidator(_validate_strict_duration_sec),
-    Field(gt=0.0, le=MAX_CHUNK_DURATION_SEC),
-]
-StrictArcDurationSec = Annotated[StrictInt, Field(gt=0, le=MAX_ARC_DURATION_SEC)]
-StrictFalse = Annotated[Literal[False], BeforeValidator(_validate_strict_false)]
 
 
 class StoryPlanApprovalStatus(str, Enum):
@@ -308,6 +226,8 @@ class StoryPlan(BaseModel):
     knowledge_versions_by_sku: dict[NonBlankStr, StrictPositiveInt] = Field(default_factory=dict)
     arcs: list[StoryArc] = Field(min_length=1)
     is_synthetic: StrictBool = True
+    # Chính sách điều phối E04 theo nguyên tắc deny-by-default cho mọi kế hoạch E01 kế thừa (REV-02).
+    replan_policy: ReplanFlexibilityPolicy = Field(default_factory=ReplanFlexibilityPolicy)
 
     @field_validator("pinned_sku_ids")
     @classmethod
