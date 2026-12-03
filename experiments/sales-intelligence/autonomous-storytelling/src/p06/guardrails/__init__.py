@@ -83,6 +83,8 @@ from p06.guardrails.prohibited_echo_guard import (
 from p06.guardrails.prohibited_topic_guard import (
     SYSTEM_DEFAULT_PROHIBITED_PHRASES,
     CurrentPolicyContext,
+    DraftPolicyValidationResult,
+    DraftTopicPolicyReport,
     PolicyFailureClassification,
     PolicyRuleScope,
     PolicySourceStatus,
@@ -95,8 +97,10 @@ from p06.guardrails.prohibited_topic_guard import (
     ProhibitedViolationKind,
     SkuPolicySlice,
     compute_candidate_content_hash,
+    compute_draft_plan_binding_digest,
     compute_story_plan_fingerprint,
     compute_topic_content_fingerprint,
+    verify_draft_policy_validation_seal,
 )
 from p06.guardrails.qualifier_preservation_guard import (
     ConditionLogicOp,
@@ -135,6 +139,8 @@ __all__ = [
     "CurrentEvidenceContext",
     "CurrentPolicyContext",
     "CurrentQualifierContext",
+    "DraftPolicyValidationResult",
+    "DraftTopicPolicyReport",
     "EligibilityRecord",
     "EntityBindingStatus",
     "EvidenceAttributionResult",
@@ -205,9 +211,11 @@ __all__ = [
     "check_topic_objective_alignment",
     "compute_candidate_content_hash",
     "compute_catalog_fingerprint",
+    "compute_draft_plan_binding_digest",
     "compute_evidence_fingerprint",
     "compute_sku_evidence_view_sha256",
     "compute_story_plan_fingerprint",
     "compute_topic_content_fingerprint",
     "validate_draft_evidence_attribution",
+    "verify_draft_policy_validation_seal",
 ]

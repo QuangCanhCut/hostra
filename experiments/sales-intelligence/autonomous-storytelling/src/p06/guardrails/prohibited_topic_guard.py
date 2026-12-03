@@ -35,6 +35,7 @@ import json
 import re
 import secrets
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Final, Literal, Optional
@@ -321,6 +322,51 @@ def compute_story_plan_fingerprint(plan: StoryPlan) -> str:
                 "position": arc.position,
                 "title": normalize_unicode_clean(arc.title),
                 "sku_id": arc.sku_id,
+                "topics": [
+                    compute_topic_content_fingerprint(topic)
+                    for topic in arc.topics
+                ],
+            }
+            for arc in plan.arcs
+        ],
+    }
+    return _canonical_json_sha256(payload)
+
+
+def compute_draft_plan_binding_digest(plan: StoryPlan) -> str:
+    """Tính SHA-256 tất định gắn chặt toàn bộ trường trọng yếu của bản nháp `StoryPlan` (`CR-T05-01`)."""
+    if not isinstance(plan, StoryPlan):
+        raise ValueError("plan phải là thực thể StoryPlan hợp lệ.")
+    payload = {
+        "contract_version": plan.contract_version,
+        "tenant_id": plan.tenant_id,
+        "session_id": plan.session_id,
+        "plan_id": plan.plan_id,
+        "plan_revision": plan.plan_revision,
+        "approval_status": plan.approval_status.value,
+        "approved_by": plan.approved_by,
+        "approved_at": _dt_canonical(plan.approved_at),
+        "session_goal": normalize_unicode_clean(plan.session_goal),
+        "pinned_sku_ids": list(plan.pinned_sku_ids),
+        "mandatory_messages": [normalize_unicode_clean(m) for m in plan.mandatory_messages],
+        "prohibited_topics": [normalize_unicode_clean(p) for p in plan.prohibited_topics],
+        "knowledge_versions_by_sku": sorted(plan.knowledge_versions_by_sku.items()),
+        "is_synthetic": plan.is_synthetic,
+        "replan_policy": plan.replan_policy.model_dump(mode="json"),
+        "arcs": [
+            {
+                "arc_id": arc.arc_id,
+                "position": arc.position,
+                "title": normalize_unicode_clean(arc.title),
+                "sku_id": arc.sku_id,
+                "target_duration_sec": arc.target_duration_sec,
+                "breakpoint_hint": arc.breakpoint_hint.value,
+                "preview_text": (
+                    normalize_unicode_clean(arc.preview_text)
+                    if arc.preview_text is not None
+                    else None
+                ),
+                "reviewed_by_merchant": arc.reviewed_by_merchant,
                 "topics": [
                     compute_topic_content_fingerprint(topic)
                     for topic in arc.topics
@@ -762,6 +808,152 @@ class ProhibitedTopicCheckResult(BaseModel):
         return self
 
 
+class DraftTopicPolicyReport(BaseModel):
+    """Báo cáo kiểm tra chính sách cấm cho từng `StoryTopic` trong bản nháp (`CR-T05-01`)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    topic_id: NonBlankStr
+    arc_id: NonBlankStr
+    effective_sku_id: OptionalNonBlankStr = None
+    status: ProhibitedCheckStatus
+    passed: StrictBool
+    violations: tuple[ProhibitedViolation, ...] = ()
+    uncertain_reasons: tuple[NonBlankStr, ...] = ()
+    unresolved_claim_ids: tuple[NonBlankStr, ...] = ()
+    unresolved_fact_refs: tuple[NonBlankStr, ...] = ()
+    checked_sku_ids: tuple[NonBlankStr, ...] = ()
+    unreferenced_mentioned_sku_ids: tuple[NonBlankStr, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_draft_topic_report_consistency(self) -> DraftTopicPolicyReport:
+        """Bảo đảm trạng thái và cờ `passed` của báo cáo chủ đề nháp luôn nhất quán."""
+        if self.status == ProhibitedCheckStatus.PASS:
+            if not self.passed:
+                raise ValueError("DraftTopicPolicyReport status=PASS bắt buộc đặt passed=True.")
+            if (
+                self.violations
+                or self.uncertain_reasons
+                or self.unresolved_claim_ids
+                or self.unresolved_fact_refs
+                or self.unreferenced_mentioned_sku_ids
+            ):
+                raise ValueError("DraftTopicPolicyReport status=PASS không được chứa vi phạm hoặc mục chưa giải quyết.")
+        elif self.status == ProhibitedCheckStatus.BLOCKED:
+            if self.passed:
+                raise ValueError("DraftTopicPolicyReport status=BLOCKED không được đặt passed=True.")
+            if not self.violations:
+                raise ValueError("DraftTopicPolicyReport status=BLOCKED phải có ít nhất 1 violation.")
+        elif self.status == ProhibitedCheckStatus.UNCERTAIN:
+            if self.passed:
+                raise ValueError("DraftTopicPolicyReport status=UNCERTAIN không được đặt passed=True.")
+            if self.violations:
+                raise ValueError("DraftTopicPolicyReport có violation phải là BLOCKED, không được là UNCERTAIN.")
+            if (
+                not self.uncertain_reasons
+                and not self.unresolved_claim_ids
+                and not self.unresolved_fact_refs
+                and not self.unreferenced_mentioned_sku_ids
+            ):
+                raise ValueError("DraftTopicPolicyReport status=UNCERTAIN phải ghi rõ lý do bất định.")
+        return self
+
+
+class DraftPolicyValidationResult(BaseModel):
+    """Kết quả kiểm định chính sách cấm ở tầng bản nháp (`DRAFT`/`REVIEW_REQUIRED`, `CR-T05-01`).
+
+    Lưu ý bất biến:
+        DTO này KHÔNG PHẢI `ProhibitedPolicyContext` (`is_runtime_policy_context=False`) và
+        KHÔNG PHẢI phán quyết xuất bản của P05 (`is_authoritative_publication_verdict=False`).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    decision_id: NonBlankStr
+    rule_version: NonBlankStr
+    is_runtime_policy_context: StrictFalse = False
+    is_authoritative_publication_verdict: StrictFalse = False
+    tenant_id: NonBlankStr
+    session_id: NonBlankStr
+    plan_id: NonBlankStr
+    plan_revision: StrictPositiveInt
+    plan_approval_status: Literal["DRAFT", "REVIEW_REQUIRED"]
+    draft_binding_digest: Sha256HexStr
+    policy_fingerprint: Sha256HexStr
+    status: ProhibitedCheckStatus
+    passed: StrictBool
+    violations: tuple[ProhibitedViolation, ...] = ()
+    uncertain_reasons: tuple[NonBlankStr, ...] = ()
+    topic_reports: tuple[DraftTopicPolicyReport, ...] = ()
+    checked_sku_ids: tuple[NonBlankStr, ...] = ()
+    sku_snapshot_bindings: tuple[tuple[NonBlankStr, SnapshotVersions], ...] = ()
+    evaluated_at: StrictAwareDatetime
+    integrity_seal: Optional[Sha256HexStr] = None
+
+    @model_validator(mode="after")
+    def validate_draft_result_consistency(self) -> DraftPolicyValidationResult:
+        """Kiểm định tính duy nhất của `topic_reports` và nhất quán trạng thái kết quả nháp."""
+        seen_topics: set[str] = set()
+        for report in self.topic_reports:
+            if report.topic_id in seen_topics:
+                raise ValueError(f"DraftPolicyValidationResult chứa topic_id trùng lặp: '{report.topic_id}'.")
+            seen_topics.add(report.topic_id)
+
+        if self.status == ProhibitedCheckStatus.PASS:
+            if not self.passed:
+                raise ValueError("DraftPolicyValidationResult status=PASS bắt buộc đặt passed=True.")
+            if self.violations or self.uncertain_reasons or any(not r.passed for r in self.topic_reports):
+                raise ValueError("DraftPolicyValidationResult status=PASS không được có vi phạm hoặc topic thất bại.")
+        elif self.status == ProhibitedCheckStatus.BLOCKED:
+            if self.passed:
+                raise ValueError("DraftPolicyValidationResult status=BLOCKED không được đặt passed=True.")
+            if not self.violations:
+                raise ValueError("DraftPolicyValidationResult status=BLOCKED phải có ít nhất 1 violation.")
+        elif self.status == ProhibitedCheckStatus.UNCERTAIN:
+            if self.passed:
+                raise ValueError("DraftPolicyValidationResult status=UNCERTAIN không được đặt passed=True.")
+            if self.violations:
+                raise ValueError("DraftPolicyValidationResult có violation phải là BLOCKED, không được là UNCERTAIN.")
+            if not self.uncertain_reasons and all(r.passed for r in self.topic_reports):
+                raise ValueError("DraftPolicyValidationResult status=UNCERTAIN phải ghi rõ lý do bất định.")
+        return self
+
+    def matches_draft_plan(self, draft_plan: StoryPlan) -> bool:
+        """Xác nhận kết quả kiểm định nháp còn nguyên niêm phong HMAC và khớp với `draft_plan`."""
+        if not isinstance(draft_plan, StoryPlan):
+            return False
+        if not verify_draft_policy_validation_seal(self):
+            return False
+        return (
+            draft_plan.tenant_id == self.tenant_id
+            and draft_plan.session_id == self.session_id
+            and draft_plan.plan_id == self.plan_id
+            and draft_plan.plan_revision == self.plan_revision
+            and draft_plan.approval_status.value == self.plan_approval_status
+            and compute_draft_plan_binding_digest(draft_plan) == self.draft_binding_digest
+        )
+
+
+def _draft_validation_seal_payload(result: DraftPolicyValidationResult) -> dict[str, Any]:
+    dumped = result.model_dump(mode="json")
+    dumped.pop("integrity_seal", None)
+    return dumped
+
+
+def verify_draft_policy_validation_seal(result: DraftPolicyValidationResult) -> bool:
+    """Xác thực chữ ký HMAC-SHA256 nội tại chứng minh kết quả do `ProhibitedTopicGuard` cấp."""
+    if not isinstance(result, DraftPolicyValidationResult):
+        return False
+    if result.integrity_seal is None:
+        return False
+    try:
+        validated = DraftPolicyValidationResult.model_validate(result.model_dump())
+    except Exception:
+        return False
+    expected = _compute_hmac_seal(_draft_validation_seal_payload(validated))
+    return hmac.compare_digest(validated.integrity_seal or "", expected)
+
+
 # ---------------------------------------------------------------------------
 # Internal Helpers: Rule Extraction, Normalization & Entity Resolution
 # ---------------------------------------------------------------------------
@@ -1104,6 +1296,23 @@ def _merge_catalog_entities(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _PreparedPolicyMaterials:
+    """Vật liệu chính sách đã chuẩn hóa dùng chung giữa Stage 1 runtime và kiểm định bản nháp."""
+
+    tenant_id: str
+    merged_catalog: tuple[CatalogEntityMetadata, ...]
+    catalog_fp: str
+    system_rules: tuple[ProhibitedPolicyRule, ...]
+    plan_rules: tuple[ProhibitedPolicyRule, ...]
+    plan_policy_status: PolicySourceStatus
+    sku_slices: tuple[SkuPolicySlice, ...]
+    valid_starts: tuple[datetime, ...]
+    valid_ends: tuple[datetime, ...]
+    future_activations: tuple[datetime, ...]
+    redacted_foreign_count: int
+
+
 class ProhibitedTopicGuard:
     """Bộ bảo vệ chủ đề và tuyên bố bị cấm hai tầng tất định (`E04-T04`, tighten-only)."""
 
@@ -1127,7 +1336,7 @@ class ProhibitedTopicGuard:
         """Danh sách cụm từ cấm mặc định bất biến ở mức hệ thống."""
         return self._system_phrases
 
-    def prepare_policy_context(
+    def _prepare_verified_policy_materials(
         self,
         *,
         story_plan: StoryPlan,
@@ -1135,30 +1344,9 @@ class ProhibitedTopicGuard:
         evaluation_time: StrictAwareDatetime,
         catalog_entities: Sequence[CatalogEntityMetadata] = (),
         trusted_view_metadata_by_sku: Optional[Mapping[str, TrustedViewMetadata]] = None,
-        session_epoch: Optional[int] = None,
-    ) -> ProhibitedPolicyContext:
-        """Stage 1: Xác thực `StoryPlan` `APPROVED`, nguồn từng SKU và niêm phong context."""
-        if not isinstance(evaluation_time, datetime) or evaluation_time.tzinfo is None or evaluation_time.utcoffset() is None:
-            raise UnverifiableEvidenceContextError(
-                "evaluation_time bắt buộc phải là timezone-aware datetime tường minh.",
-                code="UNVERIFIED_EVALUATION_TIME",
-            )
-        if story_plan.approval_status != StoryPlanApprovalStatus.APPROVED:
-            raise UnverifiableEvidenceContextError(
-                f"StoryPlan '{story_plan.plan_id}' chưa đạt trạng thái APPROVED ({story_plan.approval_status.value}).",
-                code="STORY_PLAN_NOT_APPROVED",
-            )
-        if story_plan.approved_by is None or story_plan.approved_at is None:
-            raise UnverifiableEvidenceContextError(
-                f"StoryPlan '{story_plan.plan_id}' thiếu dấu vết approved_by/approved_at.",
-                code="STORY_PLAN_MISSING_APPROVAL_PROVENANCE",
-            )
-        if session_epoch is not None and (isinstance(session_epoch, bool) or session_epoch < 1):
-            raise EvidenceScopeMismatchError(
-                "session_epoch phải là số nguyên dương >= 1.",
-                code="INVALID_SESSION_EPOCH",
-            )
-
+        missing_trusted_view_code: str = "UNVERIFIED_VIEW_PROHIBITED_CLAIMS",
+    ) -> _PreparedPolicyMaterials:
+        """Chuẩn hóa quy tắc hệ thống/kế hoạch và lát cắt từng SKU qua `EvidenceConflictDetector`."""
         tenant_id = story_plan.tenant_id
         tenant_catalog_arg = tuple(
             sorted((ent for ent in catalog_entities if ent.tenant_id == tenant_id), key=lambda e: e.sku_id)
@@ -1177,7 +1365,12 @@ class ProhibitedTopicGuard:
                     redacted_foreign_count += 1
                     continue
                 tm = trusted_view_metadata_by_sku.get(raw_item.sku_id) if trusted_view_metadata_by_sku else None
-                if tm is None or not tm.claims_certified_approved:
+                if tm is None:
+                    raise UnverifiableEvidenceContextError(
+                        f"SkuEvidenceView cho '{raw_item.sku_id}' thiếu TrustedViewMetadata certified (claims_certified_approved=True).",
+                        code=missing_trusted_view_code,
+                    )
+                if not tm.claims_certified_approved:
                     raise UnverifiableEvidenceContextError(
                         f"SkuEvidenceView cho '{raw_item.sku_id}' thiếu TrustedViewMetadata certified (claims_certified_approved=True).",
                         code="UNVERIFIED_VIEW_PROHIBITED_CLAIMS",
@@ -1348,6 +1541,72 @@ class ProhibitedTopicGuard:
                 )
             )
 
+        return _PreparedPolicyMaterials(
+            tenant_id=tenant_id,
+            merged_catalog=merged_catalog,
+            catalog_fp=catalog_fp,
+            system_rules=system_rules,
+            plan_rules=plan_rules,
+            plan_policy_status=plan_policy_status,
+            sku_slices=tuple(sku_slices),
+            valid_starts=tuple(valid_starts),
+            valid_ends=tuple(valid_ends),
+            future_activations=tuple(future_activations),
+            redacted_foreign_count=redacted_foreign_count,
+        )
+
+    def prepare_policy_context(
+        self,
+        *,
+        story_plan: StoryPlan,
+        sku_evidence_inputs: Sequence[EvidenceConflictInput | SkuEvidenceView],
+        evaluation_time: StrictAwareDatetime,
+        catalog_entities: Sequence[CatalogEntityMetadata] = (),
+        trusted_view_metadata_by_sku: Optional[Mapping[str, TrustedViewMetadata]] = None,
+        session_epoch: Optional[int] = None,
+    ) -> ProhibitedPolicyContext:
+        """Stage 1: Xác thực `StoryPlan` `APPROVED`, nguồn từng SKU và niêm phong context."""
+        if not isinstance(evaluation_time, datetime) or evaluation_time.tzinfo is None or evaluation_time.utcoffset() is None:
+            raise UnverifiableEvidenceContextError(
+                "evaluation_time bắt buộc phải là timezone-aware datetime tường minh.",
+                code="UNVERIFIED_EVALUATION_TIME",
+            )
+        if story_plan.approval_status != StoryPlanApprovalStatus.APPROVED:
+            raise UnverifiableEvidenceContextError(
+                f"StoryPlan '{story_plan.plan_id}' chưa đạt trạng thái APPROVED ({story_plan.approval_status.value}).",
+                code="STORY_PLAN_NOT_APPROVED",
+            )
+        if story_plan.approved_by is None or story_plan.approved_at is None:
+            raise UnverifiableEvidenceContextError(
+                f"StoryPlan '{story_plan.plan_id}' thiếu dấu vết approved_by/approved_at.",
+                code="STORY_PLAN_MISSING_APPROVAL_PROVENANCE",
+            )
+        if session_epoch is not None and (isinstance(session_epoch, bool) or session_epoch < 1):
+            raise EvidenceScopeMismatchError(
+                "session_epoch phải là số nguyên dương >= 1.",
+                code="INVALID_SESSION_EPOCH",
+            )
+
+        materials = self._prepare_verified_policy_materials(
+            story_plan=story_plan,
+            sku_evidence_inputs=sku_evidence_inputs,
+            evaluation_time=evaluation_time,
+            catalog_entities=catalog_entities,
+            trusted_view_metadata_by_sku=trusted_view_metadata_by_sku,
+            missing_trusted_view_code="UNVERIFIED_VIEW_PROHIBITED_CLAIMS",
+        )
+        tenant_id = materials.tenant_id
+        merged_catalog = materials.merged_catalog
+        catalog_fp = materials.catalog_fp
+        system_rules = materials.system_rules
+        plan_rules = materials.plan_rules
+        plan_policy_status = materials.plan_policy_status
+        sku_slices = materials.sku_slices
+        valid_starts = materials.valid_starts
+        valid_ends = materials.valid_ends
+        future_activations = materials.future_activations
+        redacted_foreign_count = materials.redacted_foreign_count
+
         topic_fps = tuple(
             sorted(
                 (
@@ -1421,7 +1680,7 @@ class ProhibitedTopicGuard:
             plan_policy_status=plan_policy_status,
             system_rules=system_rules,
             plan_rules=plan_rules,
-            sku_slices=tuple(sku_slices),
+            sku_slices=sku_slices,
             topic_fingerprints=topic_fps,
             topic_sku_map=topic_skus,
             catalog_entities=merged_catalog,
@@ -1437,6 +1696,398 @@ class ProhibitedTopicGuard:
         payload = draft_ctx.model_dump()
         payload["integrity_seal"] = seal
         return ProhibitedPolicyContext.model_validate(payload)
+
+    def validate_draft_story_plan(
+        self,
+        *,
+        draft_plan: StoryPlan,
+        sku_evidence_inputs: Sequence[EvidenceConflictInput | SkuEvidenceView],
+        evaluation_time: StrictAwareDatetime,
+        catalog_entities: Sequence[CatalogEntityMetadata] = (),
+        trusted_view_metadata_by_sku: Optional[Mapping[str, TrustedViewMetadata]] = None,
+    ) -> DraftPolicyValidationResult:
+        """Kiểm định chính sách cấm ở tầng bản nháp (`DRAFT`/`REVIEW_REQUIRED`) không tạo runtime context (`CR-T05-01`)."""
+        if not isinstance(evaluation_time, datetime) or evaluation_time.tzinfo is None or evaluation_time.utcoffset() is None:
+            raise UnverifiableEvidenceContextError(
+                "evaluation_time bắt buộc phải là timezone-aware datetime tường minh.",
+                code="UNVERIFIED_EVALUATION_TIME",
+            )
+        if not isinstance(draft_plan, StoryPlan):
+            raise UnverifiableEvidenceContextError(
+                "draft_plan phải là thực thể StoryPlan hợp lệ.",
+                code="INVALID_DRAFT_PLAN_TYPE",
+            )
+        if draft_plan.approval_status not in (
+            StoryPlanApprovalStatus.DRAFT,
+            StoryPlanApprovalStatus.REVIEW_REQUIRED,
+        ):
+            raise UnverifiableEvidenceContextError(
+                f"validate_draft_story_plan chỉ chấp nhận DRAFT hoặc REVIEW_REQUIRED, nhận được '{draft_plan.approval_status.value}'.",
+                code="INVALID_DRAFT_PLAN_STATUS",
+            )
+        if draft_plan.approved_by is not None or draft_plan.approved_at is not None:
+            raise UnverifiableEvidenceContextError(
+                "Bản nháp StoryPlan không được mang sẵn metadata phê duyệt (approved_by/approved_at).",
+                code="FORGED_DRAFT_APPROVAL_METADATA",
+            )
+
+        materials = self._prepare_verified_policy_materials(
+            story_plan=draft_plan,
+            sku_evidence_inputs=sku_evidence_inputs,
+            evaluation_time=evaluation_time,
+            catalog_entities=catalog_entities,
+            trusted_view_metadata_by_sku=trusted_view_metadata_by_sku,
+            missing_trusted_view_code="MISSING_PINNED_SKU_POLICY_INPUT",
+        )
+        slice_by_sku = {sl.sku_id: sl for sl in materials.sku_slices}
+
+        # Bắt buộc có đủ input/slice đã kiểm chứng cho toàn bộ pinned_sku_ids trong bản nháp.
+        missing_pinned = [sku_id for sku_id in draft_plan.pinned_sku_ids if sku_id not in slice_by_sku]
+        if missing_pinned:
+            raise UnverifiableEvidenceContextError(
+                f"Thiếu ngữ cảnh bằng chứng/chính sách cho các SKU ghim: {missing_pinned}.",
+                code="MISSING_PINNED_SKU_POLICY_INPUT",
+            )
+
+        # Kiểm tra bắt buộc không thiếu hoặc lệch knowledge_versions_by_sku cho toàn bộ pinned_sku_ids.
+        for sku_id in draft_plan.pinned_sku_ids:
+            expected_kv = slice_by_sku[sku_id].snapshot_versions.knowledge_version
+            recorded_kv = draft_plan.knowledge_versions_by_sku.get(sku_id)
+            if recorded_kv is None or recorded_kv != expected_kv:
+                raise StalePreparedEvidenceError(
+                    f"knowledge_versions_by_sku của '{sku_id}' ({recorded_kv}) lệch với nguồn hiện hành ({expected_kv}).",
+                    code="STALE_DRAFT_KNOWLEDGE_VERSION",
+                )
+
+        sku_echo_guards: dict[str, Optional[ProhibitedEchoGuard]] = {}
+        for s_id, sl in slice_by_sku.items():
+            sku_echo_guards[s_id] = (
+                ProhibitedEchoGuard(
+                    extra_prohibited_phrases=[
+                        v
+                        for r in sl.prohibited_rules
+                        for v in (r.lexicon_variants or (r.normalized_phrase,))
+                    ]
+                )
+                if sl.prohibited_rules
+                else None
+            )
+
+        pinned_skus = tuple(draft_plan.pinned_sku_ids)
+        default_sku_id = pinned_skus[0] if pinned_skus else "SHOP_WIDE"
+        default_sku_name = (
+            slice_by_sku[default_sku_id].sku_name
+            if default_sku_id in slice_by_sku
+            else "Shop Catalog"
+        )
+        matchers = build_entity_matchers(
+            tenant_id=materials.tenant_id,
+            target_sku_id=default_sku_id,
+            target_sku_name=default_sku_name,
+            catalog_entities=materials.merged_catalog,
+        )
+
+        plan_violations: list[ProhibitedViolation] = []
+        plan_uncertain: list[str] = []
+
+        def _check_unscoped_or_entity_bound_text(
+            *,
+            text_val: str,
+            field_location: str,
+            bound_sku_id: Optional[str],
+            target_violations: list[ProhibitedViolation],
+            target_uncertain: list[str],
+            checked_skus_acc: set[str],
+            unreferenced_acc: set[str],
+            uncertain_prefix: str,
+        ) -> None:
+            self._check_system_and_echo_on_text(
+                text=text_val,
+                field_location=field_location,
+                system_rules=materials.system_rules,
+                bound_sku_id=bound_sku_id,
+                violations=target_violations,
+            )
+            self._check_plan_rules_on_text(
+                text=text_val,
+                field_location=field_location,
+                plan_rules=materials.plan_rules,
+                bound_sku_id=bound_sku_id,
+                violations=target_violations,
+            )
+            if bound_sku_id is not None:
+                sl = slice_by_sku[bound_sku_id]
+                self._check_sku_rules_on_text(
+                    text=text_val,
+                    field_location=field_location,
+                    sku_id=bound_sku_id,
+                    sku_rules=sl.prohibited_rules,
+                    sku_echo_guard=sku_echo_guards.get(bound_sku_id),
+                    violations=target_violations,
+                )
+                mentioned_skus = _match_skus_in_text(text_val, matchers)
+                for m_sku in mentioned_skus:
+                    if m_sku != bound_sku_id:
+                        unreferenced_acc.add(m_sku)
+                        target_uncertain.append(f"{uncertain_prefix}_CROSS_SKU_MENTION:{m_sku}")
+                        if m_sku in slice_by_sku:
+                            self._check_sku_rules_on_text(
+                                text=text_val,
+                                field_location=f"{field_location}.cross_sku[{m_sku}]",
+                                sku_id=m_sku,
+                                sku_rules=slice_by_sku[m_sku].prohibited_rules,
+                                sku_echo_guard=sku_echo_guards.get(m_sku),
+                                violations=target_violations,
+                            )
+                return
+
+            clauses_bound = _segment_clauses_with_entity_binding(
+                text_val,
+                referenced_skus=pinned_skus,
+                matchers=matchers,
+                allow_single_sku_default=False,
+            )
+            for c_idx, (c_text, c_sku, c_status) in enumerate(clauses_bound):
+                c_loc = f"{field_location}.clause[{c_idx}]"
+                if c_status == EntityBindingStatus.EXACT_TARGET and c_sku is not None and c_sku in slice_by_sku:
+                    checked_skus_acc.add(c_sku)
+                    self._check_sku_rules_on_text(
+                        text=c_text,
+                        field_location=c_loc,
+                        sku_id=c_sku,
+                        sku_rules=slice_by_sku[c_sku].prohibited_rules,
+                        sku_echo_guard=sku_echo_guards.get(c_sku),
+                        violations=target_violations,
+                    )
+                elif c_status == EntityBindingStatus.EXACT_OTHER_SKU and c_sku is not None:
+                    unreferenced_acc.add(c_sku)
+                    target_uncertain.append(f"{uncertain_prefix}_UNCHECKED_SKU:{c_sku}")
+                elif c_status == EntityBindingStatus.AMBIGUOUS_ENTITY:
+                    for s_id, sl in slice_by_sku.items():
+                        for rule in sl.prohibited_rules:
+                            if _match_rule_in_text(c_text, rule) is not None:
+                                target_uncertain.append(
+                                    f"AMBIGUOUS_DRAFT_PROHIBITED_RISK:{s_id}:{rule.rule_id}"
+                                )
+                        eg = sku_echo_guards.get(s_id)
+                        if eg is not None and not eg.check(c_text).passed:
+                            target_uncertain.append(f"AMBIGUOUS_DRAFT_ECHO_RISK:{s_id}")
+
+        plan_checked_skus: set[str] = set()
+        plan_unref_skus: set[str] = set()
+
+        _check_unscoped_or_entity_bound_text(
+            text_val=draft_plan.session_goal,
+            field_location="plan.session_goal",
+            bound_sku_id=None,
+            target_violations=plan_violations,
+            target_uncertain=plan_uncertain,
+            checked_skus_acc=plan_checked_skus,
+            unreferenced_acc=plan_unref_skus,
+            uncertain_prefix="SESSION_GOAL",
+        )
+
+        for m_idx, msg in enumerate(draft_plan.mandatory_messages):
+            _check_unscoped_or_entity_bound_text(
+                text_val=msg,
+                field_location=f"plan.mandatory_messages[{m_idx}]",
+                bound_sku_id=None,
+                target_violations=plan_violations,
+                target_uncertain=plan_uncertain,
+                checked_skus_acc=plan_checked_skus,
+                unreferenced_acc=plan_unref_skus,
+                uncertain_prefix="MANDATORY_MESSAGE",
+            )
+
+        topic_reports: list[DraftTopicPolicyReport] = []
+        all_violations: list[ProhibitedViolation] = list(plan_violations)
+        all_uncertain: list[str] = list(plan_uncertain)
+
+        for arc in draft_plan.arcs:
+            arc_fields: list[tuple[str, str]] = [(f"arcs[{arc.arc_id}].title", arc.title)]
+            if arc.preview_text is not None:
+                arc_fields.append((f"arcs[{arc.arc_id}].preview_text", arc.preview_text))
+            for arc_loc, arc_text in arc_fields:
+                _check_unscoped_or_entity_bound_text(
+                    text_val=arc_text,
+                    field_location=arc_loc,
+                    bound_sku_id=arc.sku_id,
+                    target_violations=all_violations,
+                    target_uncertain=all_uncertain,
+                    checked_skus_acc=plan_checked_skus,
+                    unreferenced_acc=plan_unref_skus,
+                    uncertain_prefix=f"ARC[{arc.arc_id}]",
+                )
+
+            for topic in arc.topics:
+                effective_sku_id = topic.sku_id if topic.sku_id is not None else arc.sku_id
+                topic_violations: list[ProhibitedViolation] = []
+                topic_uncertain: list[str] = []
+                unresolved_claim_ids: list[str] = []
+                unresolved_fact_refs: list[str] = []
+                checked_skus_set: set[str] = {effective_sku_id} if effective_sku_id is not None else set()
+                unreferenced_in_topic: set[str] = set()
+
+                fields_to_check: list[tuple[str, str]] = [("topic.title", topic.title)]
+                for t_idx, tp in enumerate(topic.talking_points):
+                    fields_to_check.append((f"topic.talking_points[{t_idx}]", tp))
+
+                if effective_sku_id is not None:
+                    # Khóa phạm vi SKU: CHỈ tra cứu claims và chunks của đúng effective_sku_id (cấm union cross-SKU).
+                    sl = slice_by_sku[effective_sku_id]
+                    sku_allowed_claims = dict(sl.allowed_claims_by_id)
+                    sku_active_chunks = set(sl.active_chunk_ids)
+
+                    for eid in topic.fact_refs:
+                        if eid not in sku_active_chunks:
+                            unresolved_fact_refs.append(eid)
+                            topic_uncertain.append(f"UNRESOLVED_FACT_REF_ID:{eid}")
+
+                    for cid in topic.allowed_claim_ids:
+                        ctext = sku_allowed_claims.get(cid)
+                        if ctext is None:
+                            unresolved_claim_ids.append(cid)
+                            topic_uncertain.append(f"UNRESOLVED_ALLOWED_CLAIM_ID:{cid}")
+                        else:
+                            fields_to_check.append((f"topic.allowed_claims[{cid}]", ctext))
+                else:
+                    # Global topic (effective_sku_id is None): cấm gắn fact_refs hoặc allowed_claim_ids.
+                    if topic.fact_refs or topic.allowed_claim_ids:
+                        unresolved_fact_refs.extend(topic.fact_refs)
+                        unresolved_claim_ids.extend(topic.allowed_claim_ids)
+                        topic_uncertain.append("UNSCOPED_TOPIC_SKU_BINDING")
+
+                for loc, text_val in fields_to_check:
+                    _check_unscoped_or_entity_bound_text(
+                        text_val=text_val,
+                        field_location=f"arcs[{arc.arc_id}].topics[{topic.topic_id}].{loc}",
+                        bound_sku_id=effective_sku_id,
+                        target_violations=topic_violations,
+                        target_uncertain=topic_uncertain,
+                        checked_skus_acc=checked_skus_set,
+                        unreferenced_acc=unreferenced_in_topic,
+                        uncertain_prefix="TOPIC",
+                    )
+
+                unique_topic_violations = self._deduplicate_violations(topic_violations)
+                unique_topic_uncertain = tuple(dict.fromkeys(topic_uncertain))
+                unique_unref_topic = tuple(sorted(unreferenced_in_topic))
+
+                if unique_topic_violations:
+                    t_status = ProhibitedCheckStatus.BLOCKED
+                    t_passed = False
+                elif (
+                    unique_topic_uncertain
+                    or unresolved_claim_ids
+                    or unresolved_fact_refs
+                    or unique_unref_topic
+                ):
+                    t_status = ProhibitedCheckStatus.UNCERTAIN
+                    t_passed = False
+                else:
+                    t_status = ProhibitedCheckStatus.PASS
+                    t_passed = True
+
+                topic_reports.append(
+                    DraftTopicPolicyReport(
+                        topic_id=topic.topic_id,
+                        arc_id=arc.arc_id,
+                        effective_sku_id=effective_sku_id,
+                        status=t_status,
+                        passed=t_passed,
+                        violations=unique_topic_violations,
+                        uncertain_reasons=unique_topic_uncertain,
+                        unresolved_claim_ids=tuple(unresolved_claim_ids),
+                        unresolved_fact_refs=tuple(unresolved_fact_refs),
+                        checked_sku_ids=tuple(sorted(checked_skus_set)),
+                        unreferenced_mentioned_sku_ids=unique_unref_topic,
+                    )
+                )
+                all_violations.extend(unique_topic_violations)
+                all_uncertain.extend(unique_topic_uncertain)
+
+        unique_all_violations = self._deduplicate_violations(all_violations)
+        unique_all_uncertain = tuple(dict.fromkeys(all_uncertain))
+        any_topic_failed = any(not r.passed for r in topic_reports)
+
+        if unique_all_violations:
+            overall_status = ProhibitedCheckStatus.BLOCKED
+            overall_passed = False
+        elif unique_all_uncertain or any_topic_failed:
+            overall_status = ProhibitedCheckStatus.UNCERTAIN
+            overall_passed = False
+        else:
+            overall_status = ProhibitedCheckStatus.PASS
+            overall_passed = True
+
+        draft_digest = compute_draft_plan_binding_digest(draft_plan)
+        policy_fp = _canonical_json_sha256(
+            {
+                "rule_version": self.RULE_VERSION,
+                "tenant_id": materials.tenant_id,
+                "plan_id": draft_plan.plan_id,
+                "plan_revision": draft_plan.plan_revision,
+                "draft_binding_digest": draft_digest,
+                "system_rules": [r.normalized_phrase for r in materials.system_rules],
+                "plan_rules": [
+                    {
+                        "phrase": r.normalized_phrase,
+                        "variants": list(r.lexicon_variants),
+                        "theme_code": r.theme_code,
+                    }
+                    for r in materials.plan_rules
+                ],
+                "sku_rules": [
+                    {
+                        "sku_id": sl.sku_id,
+                        "source_fp": sl.source_fingerprint,
+                        "rules": [
+                            {"phrase": r.normalized_phrase, "variants": list(r.lexicon_variants)}
+                            for r in sl.prohibited_rules
+                        ],
+                    }
+                    for sl in materials.sku_slices
+                ],
+                "catalog_fingerprint": materials.catalog_fp,
+            }
+        )
+        decision_id = "ptg-draft-" + _canonical_json_sha256(
+            {
+                "policy_fp": policy_fp,
+                "draft_digest": draft_digest,
+                "status": overall_status.value,
+                "eval_at": _dt_canonical(evaluation_time),
+            }
+        )[:16]
+        checked_skus = tuple(sorted(set(draft_plan.pinned_sku_ids) | plan_checked_skus))
+        sku_bindings_snap = tuple(
+            (sku_id, slice_by_sku[sku_id].snapshot_versions)
+            for sku_id in sorted(slice_by_sku)
+        )
+
+        unsealed_result = DraftPolicyValidationResult(
+            decision_id=decision_id,
+            rule_version=self.RULE_VERSION,
+            tenant_id=materials.tenant_id,
+            session_id=draft_plan.session_id,
+            plan_id=draft_plan.plan_id,
+            plan_revision=draft_plan.plan_revision,
+            plan_approval_status=draft_plan.approval_status.value,
+            draft_binding_digest=draft_digest,
+            policy_fingerprint=policy_fp,
+            status=overall_status,
+            passed=overall_passed,
+            violations=unique_all_violations,
+            uncertain_reasons=unique_all_uncertain,
+            topic_reports=tuple(topic_reports),
+            checked_sku_ids=checked_skus,
+            sku_snapshot_bindings=sku_bindings_snap,
+            evaluated_at=evaluation_time,
+        )
+        seal = _compute_hmac_seal(_draft_validation_seal_payload(unsealed_result))
+        payload = unsealed_result.model_dump()
+        payload["integrity_seal"] = seal
+        return DraftPolicyValidationResult.model_validate(payload)
 
     def check_topic(
         self,
@@ -2372,6 +3023,8 @@ class ProhibitedTopicGuard:
 
 __all__ = [
     "CurrentPolicyContext",
+    "DraftPolicyValidationResult",
+    "DraftTopicPolicyReport",
     "PolicyFailureClassification",
     "PolicyRuleScope",
     "PolicySourceStatus",
@@ -2385,6 +3038,8 @@ __all__ = [
     "SYSTEM_DEFAULT_PROHIBITED_PHRASES",
     "SkuPolicySlice",
     "compute_candidate_content_hash",
+    "compute_draft_plan_binding_digest",
     "compute_story_plan_fingerprint",
     "compute_topic_content_fingerprint",
+    "verify_draft_policy_validation_seal",
 ]
