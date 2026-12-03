@@ -19,11 +19,57 @@
 from __future__ import annotations
 
 from p06.planning.arc_sequencer import ArcSequencer, TopicSelectionResult
+from p06.planning.blocked_topic_registry import (
+    REASON_PRIORITY,
+    AckGroundedHistorySnapshot,
+    AckGroundedProgressTracker,
+    AckGroundedTurnRecord,
+    BlockedTopicLedgerEntry,
+    BlockedTopicLedgerSnapshot,
+    BlockedTopicRegistry,
+    ConflictFindingReference,
+    OwnerActionOccurrence,
+    PlanMigrationResult,
+    RegistryMutationResult,
+    RevalidationContext,
+    RevalidationOutcome,
+    TopicBlockCauseRecord,
+    TopicBlockRequest,
+    VerifiedConflictRevalidationEvidence,
+    verify_conflict_revalidation_evidence_seal,
+)
+from p06.planning.bounded_replanner import (
+    MAX_STALL_REVALIDATIONS_PER_STATE,
+    PROPOSAL_SIGNATURE_FORMAT_VERSION,
+    BoundedReplanner,
+    ProposalHistoryRecord,
+    ProposalHistorySnapshot,
+    ProposalSignaturePayload,
+    ReplanDecision,
+    ReplanDecisionKind,
+    ReplanSelectionRequest,
+    ReplanTransitionAccountingIntent,
+    StallEvaluationState,
+    compute_proposal_signature,
+    compute_stall_fingerprint,
+)
 from p06.planning.draft_dtos import (
     ChunkDraftLLMOutput,
     StoryArcDraftLLMOutput,
     StoryPlanDraftLLMOutput,
     StoryTopicDraftLLMOutput,
+)
+from p06.planning.planner_budget import (
+    BoundedPlannerCallRunner,
+    ComputeChargeBasis,
+    PlannerAttemptRecord,
+    PlannerBudgetExhaustedError,
+    PlannerBudgetSnapshot,
+    PlannerBudgetTracker,
+    PlannerCallerTimeoutError,
+    PlannerCallRole,
+    PlannerFailureDisposition,
+    classify_planner_provider_error,
 )
 from p06.planning.prompt_loader import (
     DEFAULT_PROMPTS_DIR,
@@ -34,8 +80,11 @@ from p06.planning.prompt_loader import (
 )
 from p06.planning.story_planner import (
     MerchantGoalInput,
+    PlannerExecutionMode,
     SimulatedMerchantApprovalBoundary,
     StoryPlanner,
+    StoryPlannerHardeningConfig,
+    StoryPlannerRunResult,
 )
 
 __all__ = [
@@ -50,11 +99,56 @@ __all__ = [
     "StoryArcDraftLLMOutput",
     "StoryPlanDraftLLMOutput",
     "StoryTopicDraftLLMOutput",
-    # StoryPlanner & Merchant Approval Boundary
+    # StoryPlanner, Planner Budget & Merchant Approval Boundary
+    "BoundedPlannerCallRunner",
+    "ComputeChargeBasis",
     "MerchantGoalInput",
+    "PlannerAttemptRecord",
+    "PlannerBudgetExhaustedError",
+    "PlannerBudgetSnapshot",
+    "PlannerBudgetTracker",
+    "PlannerCallRole",
+    "PlannerCallerTimeoutError",
+    "PlannerExecutionMode",
+    "PlannerFailureDisposition",
     "SimulatedMerchantApprovalBoundary",
     "StoryPlanner",
+    "StoryPlannerHardeningConfig",
+    "StoryPlannerRunResult",
+    "classify_planner_provider_error",
     # Arc Sequencer
     "ArcSequencer",
     "TopicSelectionResult",
+    # BlockedTopicRegistry & ACK-Grounded Progress (E04-T05)
+    "AckGroundedHistorySnapshot",
+    "AckGroundedProgressTracker",
+    "AckGroundedTurnRecord",
+    "BlockedTopicLedgerEntry",
+    "BlockedTopicLedgerSnapshot",
+    "BlockedTopicRegistry",
+    "ConflictFindingReference",
+    "OwnerActionOccurrence",
+    "PlanMigrationResult",
+    "REASON_PRIORITY",
+    "RegistryMutationResult",
+    "RevalidationContext",
+    "RevalidationOutcome",
+    "TopicBlockCauseRecord",
+    "TopicBlockRequest",
+    "VerifiedConflictRevalidationEvidence",
+    "verify_conflict_revalidation_evidence_seal",
+    # Two-Tier BoundedReplanner & Proposal Dedup (E04-T05)
+    "BoundedReplanner",
+    "MAX_STALL_REVALIDATIONS_PER_STATE",
+    "PROPOSAL_SIGNATURE_FORMAT_VERSION",
+    "ProposalHistoryRecord",
+    "ProposalHistorySnapshot",
+    "ProposalSignaturePayload",
+    "ReplanDecision",
+    "ReplanDecisionKind",
+    "ReplanSelectionRequest",
+    "ReplanTransitionAccountingIntent",
+    "StallEvaluationState",
+    "compute_proposal_signature",
+    "compute_stall_fingerprint",
 ]
