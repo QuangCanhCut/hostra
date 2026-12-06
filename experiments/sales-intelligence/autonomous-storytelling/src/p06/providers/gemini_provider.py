@@ -28,9 +28,10 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
-from collections.abc import Mapping
-from typing import Any, Final, Optional, Protocol, TypeVar, runtime_checkable
+from collections.abc import Callable, Mapping
+from typing import Any, Final, NoReturn, Optional, Protocol, TypeVar, runtime_checkable
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -40,9 +41,13 @@ from p06.providers.base import (
     GenerationRequest,
     GenerationResult,
     LLMProvider,
+    ProviderAttemptFencedError,
     ProviderAuthError,
+    ProviderCapabilities,
     ProviderConfigError,
     ProviderError,
+    ProviderExecutionConfig,
+    ProviderExecutionControl,
     ProviderRateLimitError,
     ProviderTelemetry,
     ProviderTier,
@@ -51,7 +56,9 @@ from p06.providers.base import (
     StrictNonNegFloat,
     StrictPositiveFloat,
     TokenUsageSource,
+    TransportDispatchState,
 )
+from p06.schemas.resilience import CallRole
 from p06.schemas.story import (
     NonBlankStr,
     OptionalNonBlankStr,
@@ -279,8 +286,18 @@ class GeminiRestClient(GeminiClientProtocol):
         min_request_interval_sec: float = 0.0,
         max_requests: Optional[int] = None,
         stop_on_rate_limit: bool = True,
+        max_http_retries: int = 0,
         http_client: Optional[httpx.Client] = None,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if (
+            isinstance(max_http_retries, bool)
+            or not isinstance(max_http_retries, int)
+            or max_http_retries < 0
+        ):
+            raise ProviderConfigError(
+                f"max_http_retries phải là số nguyên không âm, nhận được {max_http_retries!r}."
+            )
         self._api_key_env = api_key_env
         self._base_url = base_url.rstrip("/")
         self._thinking_budget = thinking_budget
@@ -292,26 +309,60 @@ class GeminiRestClient(GeminiClientProtocol):
         self._min_request_interval_sec = max(0.0, float(min_request_interval_sec))
         self._max_requests = max_requests
         self._stop_on_rate_limit = stop_on_rate_limit
+        self._max_http_retries: int = max_http_retries
         self._http_client = http_client
+        self._monotonic_clock: Callable[[], float] = monotonic_clock
+        # Bảo vệ toàn bộ trạng thái chia sẻ bằng RLock; tuyệt đối không giữ lock khi sleep/HTTP.
+        self._state_lock = threading.RLock()
         self._requests_attempted: int = 0
         self._last_request_start_monotonic: Optional[float] = None
         self._rate_limited: bool = False
         self._last_response_headers: dict[str, str] = {}
 
     @property
+    def max_http_retries(self) -> int:
+        """Số lần tự động retry ở tầng HTTP client (E04 bắt buộc bằng `0`)."""
+        return self._max_http_retries
+
+    @property
     def requests_attempted(self) -> int:
         """Tổng số yêu cầu HTTP thật đã bắt đầu gửi qua client này."""
-        return self._requests_attempted
+        with self._state_lock:
+            return self._requests_attempted
 
     @property
     def rate_limited(self) -> bool:
         """`True` nếu client từng gặp HTTP 429 trong phiên hiện tại."""
-        return self._rate_limited
+        with self._state_lock:
+            return self._rate_limited
 
     @property
     def last_response_headers(self) -> dict[str, str]:
         """Các HTTP response header an toàn (đã lọc khóa) từ lần gọi gần nhất."""
-        return dict(self._last_response_headers)
+        with self._state_lock:
+            return dict(self._last_response_headers)
+
+    def estimate_projected_pacing_sec(
+        self,
+        *,
+        now_monotonic: Optional[float] = None,
+    ) -> float:
+        """Ước lượng thời gian giãn nhịp tối thiểu còn lại (giây) dưới `_state_lock`."""
+        with self._state_lock:
+            if (
+                self._min_request_interval_sec <= 0.0
+                or self._last_request_start_monotonic is None
+            ):
+                return 0.0
+            now = (
+                float(now_monotonic)
+                if now_monotonic is not None
+                else float(self._monotonic_clock())
+            )
+            return max(
+                0.0,
+                self._min_request_interval_sec - (now - self._last_request_start_monotonic),
+            )
 
     def _require_api_key(self) -> str:
         api_key = os.environ.get(self._api_key_env)
@@ -323,21 +374,34 @@ class GeminiRestClient(GeminiClientProtocol):
 
     def _preflight_and_pace(self) -> None:
         """Kiểm tra rào rate-limit/budget toàn cục và giãn nhịp giữa hai request liên tiếp."""
-        if self._stop_on_rate_limit and self._rate_limited:
-            raise ProviderRateLimitError(
-                "Đã dừng an toàn sau lỗi HTTP 429 trước đó; không gửi thêm request."
-            )
-        if self._max_requests is not None and self._requests_attempted >= self._max_requests:
-            raise ProviderConfigError(
-                f"GLOBAL_REQUEST_BUDGET_EXCEEDED: Đã chạm trần {self._max_requests} API requests."
-            )
-        if self._min_request_interval_sec > 0.0 and self._last_request_start_monotonic is not None:
-            elapsed = time.monotonic() - self._last_request_start_monotonic
-            wait_sec = self._min_request_interval_sec - elapsed
-            if wait_sec > 0.0:
-                time.sleep(wait_sec)
-        self._requests_attempted += 1
-        self._last_request_start_monotonic = time.monotonic()
+        with self._state_lock:
+            if self._stop_on_rate_limit and self._rate_limited:
+                raise ProviderRateLimitError(
+                    "Đã dừng an toàn sau lỗi HTTP 429 trước đó; không gửi thêm request."
+                )
+            if self._max_requests is not None and self._requests_attempted >= self._max_requests:
+                raise ProviderConfigError(
+                    f"GLOBAL_REQUEST_BUDGET_EXCEEDED: Đã chạm trần {self._max_requests} API requests."
+                )
+            wait_sec = 0.0
+            if self._min_request_interval_sec > 0.0 and self._last_request_start_monotonic is not None:
+                elapsed = time.monotonic() - self._last_request_start_monotonic
+                wait_sec = max(0.0, self._min_request_interval_sec - elapsed)
+
+        if wait_sec > 0.0:
+            time.sleep(wait_sec)
+
+        with self._state_lock:
+            if self._stop_on_rate_limit and self._rate_limited:
+                raise ProviderRateLimitError(
+                    "Đã dừng an toàn sau lỗi HTTP 429 trước đó; không gửi thêm request."
+                )
+            if self._max_requests is not None and self._requests_attempted >= self._max_requests:
+                raise ProviderConfigError(
+                    f"GLOBAL_REQUEST_BUDGET_EXCEEDED: Đã chạm trần {self._max_requests} API requests."
+                )
+            self._requests_attempted += 1
+            self._last_request_start_monotonic = time.monotonic()
 
     @staticmethod
     def _extract_safe_headers(response: httpx.Response) -> dict[str, str]:
@@ -369,13 +433,15 @@ class GeminiRestClient(GeminiClientProtocol):
                 f"Lỗi kết nối HTTP khi kiểm tra metadata model '{model_id}': {type(exc).__name__}."
             ) from exc
 
-        self._last_response_headers = self._extract_safe_headers(response)
+        with self._state_lock:
+            self._last_response_headers = self._extract_safe_headers(response)
+            if response.status_code == 429:
+                self._rate_limited = True
         if response.status_code in (401, 403):
             raise ProviderAuthError(
                 f"Gemini API từ chối xác thực (HTTP {response.status_code}) khi kiểm tra model '{model_id}'."
             )
         if response.status_code == 429:
-            self._rate_limited = True
             raise ProviderRateLimitError(
                 f"Gemini API vượt giới hạn tần suất hoặc hạn mức (HTTP 429) cho model '{model_id}'."
             )
@@ -404,19 +470,15 @@ class GeminiRestClient(GeminiClientProtocol):
             "response_headers": self.last_response_headers,
         }
 
-    def generate_json(
+    def _build_generate_content_payload(
         self,
-        model_id: str,
+        *,
         system_prompt: str,
         user_prompt: str,
         json_schema: dict[str, Any],
         sampling: dict[str, Any],
-        timeout_sec: float,
-    ) -> GeminiRawResponse:
-        """Gửi yêu cầu HTTP POST tới Gemini `generateContent` và chuẩn hóa phản hồi."""
-        api_key = self._require_api_key()
-        self._preflight_and_pace()
-
+    ) -> dict[str, Any]:
+        """Dựng payload chuẩn `generateContent` kèm schema OpenAPI đã lọc tương thích Gemini."""
         clean_schema = _sanitize_gemini_response_schema(json_schema)
         generation_config: dict[str, Any] = {
             "responseMimeType": "application/json",
@@ -435,63 +497,108 @@ class GeminiRestClient(GeminiClientProtocol):
         elif self._thinking_budget is not None:
             generation_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
 
-        payload: dict[str, Any] = {
+        return {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": generation_config,
         }
-        url = f"{self._base_url}/models/{model_id}:generateContent"
-        headers = {
-            "x-goog-api-key": api_key,
-            "Content-Type": "application/json",
-        }
 
-        try:
-            if self._http_client is not None:
-                response = self._http_client.post(
-                    url,
-                    headers=headers,
-                    json=payload,
-                    timeout=timeout_sec,
-                )
-            else:
-                with httpx.Client(timeout=timeout_sec) as client:
-                    response = client.post(url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(
-                f"Quá thời gian chờ phản hồi từ Gemini ({timeout_sec}s) cho model '{model_id}'."
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise ProviderTransportError(
-                f"Lỗi kết nối HTTP tới Gemini API cho model '{model_id}': {type(exc).__name__}."
-            ) from exc
+    def _post_generate_content(
+        self,
+        *,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout_sec: float,
+    ) -> httpx.Response:
+        """Gửi HTTP POST tới endpoint `generateContent` với `timeout_sec` cho trước."""
+        if self._http_client is not None:
+            return self._http_client.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=timeout_sec,
+            )
+        with httpx.Client(timeout=timeout_sec) as client:
+            return client.post(url, headers=headers, json=payload)
 
-        self._last_response_headers = self._extract_safe_headers(response)
+    def _parse_generate_content_response(
+        self,
+        response: httpx.Response,
+        *,
+        model_id: str,
+        dispatch_state: Optional[TransportDispatchState] = None,
+        attempt_id: Optional[str] = None,
+        pacing_sleep_ms: Optional[float] = None,
+    ) -> GeminiRawResponse:
+        """Kiểm tra mã HTTP và chuẩn hóa phản hồi JSON từ Gemini API."""
+        def _raise_err(
+            exc_cls: type[ProviderError],
+            msg: str,
+            *,
+            status_code: Optional[int] = None,
+        ) -> NoReturn:
+            err = exc_cls(
+                msg,
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+                status_code=status_code,
+            )
+            if pacing_sleep_ms is not None:
+                setattr(err, "pacing_sleep_ms", pacing_sleep_ms)
+            raise err
+
+        with self._state_lock:
+            self._last_response_headers = self._extract_safe_headers(response)
+            if response.status_code == 429:
+                self._rate_limited = True
+
         if response.status_code in (401, 403):
-            raise ProviderAuthError(
-                f"Gemini API từ chối xác thực (HTTP {response.status_code}) cho model '{model_id}'."
+            _raise_err(
+                ProviderAuthError,
+                f"Gemini API từ chối xác thực (HTTP {response.status_code}) cho model '{model_id}'.",
+                status_code=response.status_code,
             )
         if response.status_code == 429:
-            self._rate_limited = True
-            raise ProviderRateLimitError(
-                f"Gemini API vượt giới hạn tần suất hoặc hạn mức (HTTP 429) cho model '{model_id}'."
+            _raise_err(
+                ProviderRateLimitError,
+                f"Gemini API vượt giới hạn tần suất hoặc hạn mức (HTTP 429) cho model '{model_id}'.",
+                status_code=response.status_code,
+            )
+        if response.status_code == 404:
+            _raise_err(
+                ProviderConfigError,
+                f"Model '{model_id}' không tồn tại hoặc không khả dụng (HTTP 404).",
+                status_code=response.status_code,
             )
         if response.status_code != _HTTP_OK:
             snippet = response.text[:_MAX_ERROR_BODY_CHARS].strip()
-            raise ProviderTransportError(
-                f"Gemini API trả về HTTP {response.status_code} cho model '{model_id}': {snippet}"
+            _raise_err(
+                ProviderTransportError,
+                f"Gemini API trả về HTTP {response.status_code} cho model '{model_id}': {snippet}",
+                status_code=response.status_code,
             )
 
         try:
             body = response.json()
         except (ValueError, json.JSONDecodeError) as exc:
-            raise ProviderTransportError(
-                f"Phản hồi Gemini API không phải JSON hợp lệ: {type(exc).__name__}."
-            ) from exc
+            _raise_err(
+                ProviderTransportError,
+                f"Phản hồi Gemini API không phải JSON hợp lệ: {type(exc).__name__}.",
+            )
+
+        if not isinstance(body, Mapping):
+            _raise_err(
+                ProviderTransportError,
+                "Phản hồi Gemini API không phải đối tượng JSON (dict).",
+            )
 
         candidates = body.get("candidates")
         if not isinstance(candidates, list) or not candidates:
-            raise ProviderTransportError("Phản hồi Gemini API thiếu danh sách 'candidates'.")
+            _raise_err(
+                ProviderTransportError,
+                "Phản hồi Gemini API thiếu danh sách 'candidates'.",
+            )
 
         first_candidate = candidates[0] if isinstance(candidates[0], Mapping) else {}
         content = first_candidate.get("content")
@@ -534,6 +641,234 @@ class GeminiRestClient(GeminiClientProtocol):
             thinking_tokens=think_tok,
             finish_reason=finish_reason,
         )
+
+    def generate_json(
+        self,
+        model_id: str,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any],
+        sampling: dict[str, Any],
+        timeout_sec: float,
+    ) -> GeminiRawResponse:
+        """Gửi yêu cầu HTTP POST tới Gemini `generateContent` và chuẩn hóa phản hồi."""
+        api_key = self._require_api_key()
+        self._preflight_and_pace()
+
+        payload = self._build_generate_content_payload(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=json_schema,
+            sampling=sampling,
+        )
+        url = f"{self._base_url}/models/{model_id}:generateContent"
+        headers = {
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        }
+
+        try:
+            response = self._post_generate_content(
+                url=url,
+                headers=headers,
+                payload=payload,
+                timeout_sec=timeout_sec,
+            )
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeoutError(
+                f"Quá thời gian chờ phản hồi từ Gemini ({timeout_sec}s) cho model '{model_id}'."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ProviderTransportError(
+                f"Lỗi kết nối HTTP tới Gemini API cho model '{model_id}': {type(exc).__name__}."
+            ) from exc
+
+        return self._parse_generate_content_response(response, model_id=model_id)
+
+    def generate_json_e04(
+        self,
+        model_id: str,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any],
+        sampling: dict[str, Any],
+        *,
+        execution_config: ProviderExecutionConfig,
+        execution_control: ProviderExecutionControl,
+    ) -> tuple[GeminiRawResponse, float, TransportDispatchState]:
+        """Gửi yêu cầu E04 tới Gemini có fencing trước dispatch, đo `pacing_sleep_ms` và không giữ lock khi ngủ/HTTP.
+
+        Args:
+            model_id: Mã mô hình Gemini đã xác minh.
+            system_prompt: Chỉ dẫn hệ thống.
+            user_prompt: Ngữ cảnh người dùng.
+            json_schema: JSON Schema đích.
+            sampling: Tham số lấy mẫu đã hợp nhất.
+            execution_config: Cấu hình timeout, attempt_id, call_seq_id, call_role cho E04.
+            execution_control: Bộ điều khiển đồng hồ, hàm ngủ, callback và `TransportFence`.
+
+        Returns:
+            tuple[GeminiRawResponse, float, TransportDispatchState]: Phản hồi thô,
+                thời gian giãn nhịp thực tế (`pacing_sleep_ms`) và `DISPATCHED_CONFIRMED`.
+        """
+        def _raise_e04_err(
+            exc_cls: type[ProviderError],
+            msg: str,
+            *,
+            dispatch_state: TransportDispatchState,
+            pacing_ms: float,
+            cause: Optional[BaseException] = None,
+        ) -> NoReturn:
+            err = exc_cls(
+                msg,
+                dispatch_state=dispatch_state,
+                attempt_id=execution_config.attempt_id,
+            )
+            setattr(err, "pacing_sleep_ms", pacing_ms)
+            if cause is not None:
+                raise err from cause
+            raise err
+
+        if self._max_http_retries != 0:
+            _raise_e04_err(
+                ProviderConfigError,
+                f"E04 bắt buộc GeminiRestClient.max_http_retries == 0, nhận được {self._max_http_retries}.",
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                pacing_ms=0.0,
+            )
+
+        try:
+            api_key = self._require_api_key()
+        except ProviderAuthError as exc:
+            _raise_e04_err(
+                ProviderAuthError,
+                str(exc),
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                pacing_ms=0.0,
+                cause=exc,
+            )
+
+        if execution_control.fence.is_fenced:
+            _raise_e04_err(
+                ProviderAttemptFencedError,
+                f"Attempt '{execution_config.attempt_id}' đã bị fence trước bước pacing.",
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                pacing_ms=0.0,
+            )
+
+        # Vòng lặp pacing + kiểm tra lại dưới `_state_lock`: không giữ lock khi sleep nhưng
+        # chỉ xác nhận dispatch khi khoảng cách tới `_last_request_start_monotonic` đã thỏa mãn.
+        pacing_sleep_ms = 0.0
+        force_dispatch_after_static_clock = False
+        while True:
+            wait_sec = 0.0
+            with self._state_lock:
+                if execution_control.fence.is_fenced:
+                    _raise_e04_err(
+                        ProviderAttemptFencedError,
+                        f"Attempt '{execution_config.attempt_id}' đã bị fence trước bước pacing/dispatch.",
+                        dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                        pacing_ms=pacing_sleep_ms,
+                    )
+                if self._stop_on_rate_limit and self._rate_limited:
+                    _raise_e04_err(
+                        ProviderRateLimitError,
+                        "Đã dừng an toàn sau lỗi HTTP 429 trước đó; không gửi thêm request.",
+                        dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                        pacing_ms=pacing_sleep_ms,
+                    )
+                if self._max_requests is not None and self._requests_attempted >= self._max_requests:
+                    _raise_e04_err(
+                        ProviderConfigError,
+                        f"GLOBAL_REQUEST_BUDGET_EXCEEDED: Đã chạm trần {self._max_requests} API requests.",
+                        dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                        pacing_ms=pacing_sleep_ms,
+                    )
+                if (
+                    not force_dispatch_after_static_clock
+                    and self._min_request_interval_sec > 0.0
+                    and self._last_request_start_monotonic is not None
+                ):
+                    now_mono = float(execution_control.monotonic_clock())
+                    wait_sec = max(
+                        0.0,
+                        self._min_request_interval_sec
+                        - (now_mono - self._last_request_start_monotonic),
+                    )
+                if wait_sec <= 0.0:
+                    if not execution_control.fence.try_commit_dispatch():
+                        _raise_e04_err(
+                            ProviderAttemptFencedError,
+                            f"Attempt '{execution_config.attempt_id}' bị fence ngay trước ranh giới gửi HTTP.",
+                            dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                            pacing_ms=pacing_sleep_ms,
+                        )
+                    self._requests_attempted += 1
+                    self._last_request_start_monotonic = float(execution_control.monotonic_clock())
+                    break
+
+            sleep_start = float(execution_control.monotonic_clock())
+            sleep_ok = execution_control.sleep_respecting_fence(wait_sec)
+            sleep_end = float(execution_control.monotonic_clock())
+            pacing_sleep_ms += max(0.0, (sleep_end - sleep_start) * 1000.0)
+            if not sleep_ok:
+                _raise_e04_err(
+                    ProviderAttemptFencedError,
+                    f"Attempt '{execution_config.attempt_id}' đã bị fence trong lúc giãn nhịp pacing.",
+                    dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                    pacing_ms=pacing_sleep_ms,
+                )
+            if sleep_end <= sleep_start:
+                force_dispatch_after_static_clock = True
+
+        if execution_control.on_dispatch_committed is not None:
+            execution_control.on_dispatch_committed()
+
+        payload = self._build_generate_content_payload(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=json_schema,
+            sampling=sampling,
+        )
+        url = f"{self._base_url}/models/{model_id}:generateContent"
+        headers = {
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        }
+        timeout_sec = float(execution_config.timeout_sec)
+
+        try:
+            response = self._post_generate_content(
+                url=url,
+                headers=headers,
+                payload=payload,
+                timeout_sec=timeout_sec,
+            )
+        except httpx.TimeoutException as exc:
+            _raise_e04_err(
+                ProviderTimeoutError,
+                f"Quá thời gian chờ phản hồi từ Gemini ({timeout_sec}s) cho model '{model_id}'.",
+                dispatch_state=TransportDispatchState.DISPATCHED_CONFIRMED,
+                pacing_ms=pacing_sleep_ms,
+                cause=exc,
+            )
+        except httpx.HTTPError as exc:
+            _raise_e04_err(
+                ProviderTransportError,
+                f"Lỗi kết nối HTTP tới Gemini API cho model '{model_id}': {type(exc).__name__}.",
+                dispatch_state=TransportDispatchState.DISPATCHED_CONFIRMED,
+                pacing_ms=pacing_sleep_ms,
+                cause=exc,
+            )
+
+        raw_response = self._parse_generate_content_response(
+            response,
+            model_id=model_id,
+            dispatch_state=TransportDispatchState.DISPATCHED_CONFIRMED,
+            attempt_id=execution_config.attempt_id,
+            pacing_sleep_ms=pacing_sleep_ms,
+        )
+        return raw_response, pacing_sleep_ms, TransportDispatchState.DISPATCHED_CONFIRMED
 
 
 class GeminiAPIProvider(LLMProvider):
@@ -623,6 +958,13 @@ class GeminiAPIProvider(LLMProvider):
         sampling_params: dict[str, Any],
         prompt_version: str,
         thinking_tokens: Optional[int] = None,
+        call_seq_id: Optional[int] = None,
+        pacing_sleep_ms: Optional[float] = None,
+        provider_call_excluding_pacing_ms: Optional[float] = None,
+        is_injected_fault: Optional[bool] = None,
+        is_actual_http_request: Optional[bool] = None,
+        late_result_discarded: Optional[bool] = None,
+        call_role: CallRole = CallRole.UNKNOWN,
     ) -> ProviderTelemetry:
         """Tạo `ProviderTelemetry` cho lượt gọi Gemini tầng 3 (không bao giờ đánh dấu giả lập)."""
         return ProviderTelemetry(
@@ -639,7 +981,50 @@ class GeminiAPIProvider(LLMProvider):
             raw_response_valid=raw_response_valid,
             sampling_params=sampling_params,
             prompt_version=prompt_version,
+            call_seq_id=call_seq_id,
+            pacing_sleep_ms=pacing_sleep_ms,
+            provider_call_excluding_pacing_ms=provider_call_excluding_pacing_ms,
+            is_injected_fault=is_injected_fault,
+            is_actual_http_request=is_actual_http_request,
+            late_result_discarded=late_result_discarded,
+            call_role=call_role,
         )
+
+    def provider_capabilities(self) -> ProviderCapabilities:
+        """Khai báo năng lực E04 dựa trên client thực tế đang gắn với `GeminiAPIProvider`."""
+        supports_e04 = self._client is not None and (
+            isinstance(self._client, GeminiRestClient)
+            or hasattr(self._client, "generate_json_e04")
+        )
+        raw_retries = getattr(
+            self._client,
+            "_max_http_retries",
+            getattr(self._client, "max_http_retries", None),
+        )
+        max_retries_zero = (
+            supports_e04 and not isinstance(raw_retries, bool) and raw_retries == 0
+        )
+        return ProviderCapabilities(
+            uses_http=True,
+            supports_e04_execution=supports_e04,
+            supports_per_call_timeout=supports_e04,
+            supports_transport_fencing=supports_e04,
+            supports_dispatch_observation=supports_e04,
+            supports_pacing_telemetry=supports_e04,
+            max_http_retries_enforced_zero=max_retries_zero,
+        )
+
+    def estimate_projected_pacing_sec(
+        self,
+        *,
+        now_monotonic: Optional[float] = None,
+    ) -> Optional[float]:
+        """Ước lượng thời gian giãn nhịp dự kiến từ `GeminiRestClient` (nếu hỗ trợ)."""
+        if self._client is not None and hasattr(self._client, "estimate_projected_pacing_sec"):
+            if now_monotonic is not None and isinstance(self._client, GeminiRestClient):
+                return float(self._client.estimate_projected_pacing_sec(now_monotonic=now_monotonic))
+            return float(self._client.estimate_projected_pacing_sec())
+        return None
 
     def generate_structured(
         self,
@@ -788,6 +1173,221 @@ class GeminiAPIProvider(LLMProvider):
             output_schema,
             _telemetry_for,
         )
+        return GenerationResult[OutputT](
+            parsed_output=parsed,
+            raw_text=raw_response.raw_text,
+            telemetry=_telemetry_for(True),
+        )
+
+    def generate_structured_e04(
+        self,
+        request: GenerationRequest,
+        output_schema: type[OutputT],
+        *,
+        execution_config: ProviderExecutionConfig,
+        execution_control: ProviderExecutionControl,
+    ) -> GenerationResult[OutputT]:
+        """Thực thi Gemini theo hợp đồng E04 với fencing, timeout riêng và telemetry pacing đầy đủ."""
+        self._validate_runtime_guards()
+
+        if not (isinstance(output_schema, type) and issubclass(output_schema, BaseModel)):
+            raise ProviderConfigError(
+                "output_schema bắt buộc phải là một lớp con của Pydantic BaseModel.",
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            )
+
+        if request.data_classification not in self._config.data_classification_allowed:
+            raise ProviderConfigError(
+                f"Từ chối gửi dữ liệu phân loại '{request.data_classification}' lên Gemini API; "
+                f"chỉ cho phép {list(self._config.data_classification_allowed)}.",
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            )
+
+        if self._client is None or not hasattr(self._client, "generate_json_e04"):
+            raise ProviderConfigError(
+                "PROVIDER_E04_EXECUTION_UNSUPPORTED: Client Gemini hiện tại không hỗ trợ generate_json_e04.",
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            )
+
+        sampling_params = self._resolve_sampling_params(request)
+        json_schema = output_schema.model_json_schema()
+        start_ts = float(execution_control.monotonic_clock())
+
+        def _build_e04_error_telemetry(
+            *,
+            latency_ms: float,
+            pacing_ms: float,
+            finish_reason: str,
+            dispatch_state: TransportDispatchState,
+        ) -> ProviderTelemetry:
+            return self._build_telemetry(
+                latency_ms=latency_ms,
+                input_tokens=None,
+                output_tokens=None,
+                token_usage_source=TokenUsageSource.UNAVAILABLE,
+                finish_reason=finish_reason,
+                raw_response_valid=False,
+                sampling_params=sampling_params,
+                prompt_version=request.prompt_version,
+                call_seq_id=execution_config.call_seq_id,
+                pacing_sleep_ms=pacing_ms,
+                provider_call_excluding_pacing_ms=max(0.0, latency_ms - pacing_ms),
+                is_injected_fault=False,
+                is_actual_http_request=(
+                    dispatch_state == TransportDispatchState.DISPATCHED_CONFIRMED
+                ),
+                late_result_discarded=execution_control.fence.is_fenced,
+                call_role=execution_config.call_role,
+            )
+
+        try:
+            raw_response, pacing_sleep_ms, dispatch_state = self._client.generate_json_e04(
+                model_id=self._config.model_id,
+                system_prompt=request.system_prompt,
+                user_prompt=request.user_prompt,
+                json_schema=json_schema,
+                sampling=sampling_params,
+                execution_config=execution_config,
+                execution_control=execution_control,
+            )
+        except ProviderError as exc:
+            end_ts = float(execution_control.monotonic_clock())
+            raw_pacing = getattr(exc, "pacing_sleep_ms", None)
+            pacing_ms = (
+                float(raw_pacing)
+                if isinstance(raw_pacing, (int, float)) and not isinstance(raw_pacing, bool)
+                else 0.0
+            )
+            latency_ms = max(pacing_ms, max(0.0, (end_ts - start_ts) * 1000.0))
+            dispatch_state = exc.dispatch_state or execution_control.fence.dispatch_state
+            if exc.telemetry is not None:
+                finish_reason = exc.telemetry.finish_reason
+            elif isinstance(exc, ProviderAttemptFencedError):
+                finish_reason = "fenced"
+            elif isinstance(exc, ProviderTimeoutError):
+                finish_reason = "timeout"
+            elif isinstance(exc, ProviderRateLimitError):
+                finish_reason = "http_429"
+            elif isinstance(exc, ProviderAuthError):
+                finish_reason = "auth_error"
+            elif isinstance(exc, ProviderConfigError):
+                finish_reason = "config_error"
+            else:
+                finish_reason = "provider_error"
+            telemetry = _build_e04_error_telemetry(
+                latency_ms=latency_ms,
+                pacing_ms=pacing_ms,
+                finish_reason=finish_reason,
+                dispatch_state=dispatch_state,
+            )
+            new_exc = type(exc)(
+                str(exc),
+                telemetry=telemetry,
+                dispatch_state=dispatch_state,
+                attempt_id=execution_config.attempt_id,
+                status_code=exc.status_code,
+            )
+            setattr(new_exc, "pacing_sleep_ms", pacing_ms)
+            raise new_exc from exc
+        except TimeoutError as exc:
+            end_ts = float(execution_control.monotonic_clock())
+            latency_ms = max(0.0, (end_ts - start_ts) * 1000.0)
+            dispatch_state = execution_control.fence.dispatch_state
+            telemetry = _build_e04_error_telemetry(
+                latency_ms=latency_ms,
+                pacing_ms=0.0,
+                finish_reason="timeout",
+                dispatch_state=dispatch_state,
+            )
+            raise ProviderTimeoutError(
+                f"Quá thời gian chờ phản hồi từ Gemini ({execution_config.timeout_sec}s).",
+                telemetry=telemetry,
+                dispatch_state=dispatch_state,
+                attempt_id=execution_config.attempt_id,
+            ) from exc
+        except Exception as exc:
+            end_ts = float(execution_control.monotonic_clock())
+            latency_ms = max(0.0, (end_ts - start_ts) * 1000.0)
+            dispatch_state = execution_control.fence.dispatch_state
+            telemetry = _build_e04_error_telemetry(
+                latency_ms=latency_ms,
+                pacing_ms=0.0,
+                finish_reason="transport_error",
+                dispatch_state=dispatch_state,
+            )
+            raise ProviderTransportError(
+                f"Lỗi giao vận khi gọi Gemini client: {type(exc).__name__}.",
+                telemetry=telemetry,
+                dispatch_state=dispatch_state,
+                attempt_id=execution_config.attempt_id,
+            ) from exc
+
+        end_ts = float(execution_control.monotonic_clock())
+        pacing_ms = max(0.0, float(pacing_sleep_ms))
+        latency_ms = max(pacing_ms, max(0.0, (end_ts - start_ts) * 1000.0))
+        excluding_pacing_ms = max(0.0, latency_ms - pacing_ms)
+
+        if not isinstance(raw_response, GeminiRawResponse):
+            raise ProviderTransportError(
+                "Gemini client trả về kiểu không khớp GeminiRawResponse.",
+                telemetry=_build_e04_error_telemetry(
+                    latency_ms=latency_ms,
+                    pacing_ms=pacing_ms,
+                    finish_reason="invalid_client_response",
+                    dispatch_state=dispatch_state,
+                ),
+                dispatch_state=dispatch_state,
+                attempt_id=execution_config.attempt_id,
+            )
+
+        if raw_response.input_tokens is not None and raw_response.output_tokens is not None:
+            input_tokens: Optional[int] = raw_response.input_tokens
+            output_tokens: Optional[int] = raw_response.output_tokens
+            token_source = TokenUsageSource.MEASURED
+        else:
+            input_tokens = None
+            output_tokens = None
+            token_source = TokenUsageSource.UNAVAILABLE
+
+        def _telemetry_for(valid: bool) -> ProviderTelemetry:
+            return self._build_telemetry(
+                latency_ms=latency_ms,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                thinking_tokens=raw_response.thinking_tokens,
+                token_usage_source=token_source,
+                finish_reason=raw_response.finish_reason,
+                raw_response_valid=valid,
+                sampling_params=sampling_params,
+                prompt_version=request.prompt_version,
+                call_seq_id=execution_config.call_seq_id,
+                pacing_sleep_ms=pacing_ms,
+                provider_call_excluding_pacing_ms=excluding_pacing_ms,
+                is_injected_fault=False,
+                is_actual_http_request=(
+                    dispatch_state == TransportDispatchState.DISPATCHED_CONFIRMED
+                ),
+                late_result_discarded=execution_control.fence.is_fenced,
+                call_role=execution_config.call_role,
+            )
+
+        try:
+            parsed = self._parse_and_validate_json(
+                raw_response.raw_text,
+                output_schema,
+                _telemetry_for,
+            )
+        except ProviderError as exc:
+            raise type(exc)(
+                str(exc),
+                telemetry=exc.telemetry,
+                dispatch_state=dispatch_state,
+                attempt_id=execution_config.attempt_id,
+            ) from exc
+
         return GenerationResult[OutputT](
             parsed_output=parsed,
             raw_text=raw_response.raw_text,

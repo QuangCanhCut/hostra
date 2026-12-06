@@ -39,6 +39,7 @@ from typing import Any, Final, Optional
 
 import yaml
 
+from p06.adapters.trusted_evidence_bridge import compute_full_e04_story_plan_sha256
 from p06.evaluation.models import EvaluationReport, RunEvidence
 from p06.planning.prompt_loader import DEFAULT_PROMPTS_DIR, compute_prompt_hashes, load_prompt_template
 from p06.runner.config import (
@@ -46,9 +47,13 @@ from p06.runner.config import (
     ExperimentMethod,
     ExperimentRunConfig,
     RunTerminationReason,
+    RuntimeExecutionMode,
     build_sanitized_config_snapshot,
+    resolve_default_turn_budget_config,
+    resolve_session_abort_thresholds,
     sanitize_mapping_for_artifact,
 )
+from p06.schemas.resilience import ReplanFlexibilityPolicy
 from p06.schemas.story import CONTRACT_VERSION, StoryPlan
 from p06.simulation.virtual_clock import DEFAULT_SPEECH_WORDS_PER_SEC, MIN_SPEECH_DURATION_MS
 
@@ -117,15 +122,37 @@ def _compute_combined_dataset_sha256(paths: Sequence[Path]) -> Optional[str]:
     return hasher.hexdigest()
 
 
-def _compute_story_plan_sha256(story_plan: StoryPlan) -> str:
-    """Tính SHA-256 chuẩn tắc của `StoryPlan` sau khi tuần tự hóa khóa sắp xếp."""
-    canonical = json.dumps(
-        story_plan.model_dump(mode="json"),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+def compute_story_plan_sha256(
+    story_plan: StoryPlan,
+    *,
+    execution_mode: RuntimeExecutionMode = RuntimeExecutionMode.B0,
+) -> str:
+    """Tính SHA-256 chuẩn tắc của `StoryPlan` theo chế độ (`B0` tương thích CP13, `E04` băm đầy đủ)."""
+    if execution_mode == RuntimeExecutionMode.B0:
+        if story_plan.replan_policy != ReplanFlexibilityPolicy():
+            raise ValueError(
+                "Chế độ lịch sử B0 chỉ chấp nhận StoryPlan có replan_policy mặc định; "
+                "không cho phép cấu hình E04 replan_policy khác mặc định trong B0."
+            )
+        dumped = story_plan.model_dump(mode="json")
+        dumped.pop("replan_policy", None)
+        canonical = json.dumps(
+            dumped,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return compute_full_e04_story_plan_sha256(story_plan)
+
+
+def _compute_story_plan_sha256(
+    story_plan: StoryPlan,
+    *,
+    execution_mode: RuntimeExecutionMode = RuntimeExecutionMode.B0,
+) -> str:
+    """Tính SHA-256 chuẩn tắc của `StoryPlan` (giữ tương thích ngược cho caller nội bộ)."""
+    return compute_story_plan_sha256(story_plan, execution_mode=execution_mode)
 
 
 def _detect_git_metadata(repo_dir: Path) -> tuple[str, Optional[bool]]:
@@ -266,6 +293,7 @@ def build_experiment_manifest(
     prompts_dir: Optional[Path] = None,
     extra_prompt_version: Optional[str] = None,
     extra_prompt_sha256: Optional[str] = None,
+    session_abort_summary: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Xây dựng từ điển `manifest.json` đầy đủ trường truy vết tái lập cho một lần chạy.
 
@@ -324,7 +352,10 @@ def build_experiment_manifest(
         "is_synthetic": bool(story_plan.is_synthetic),
         "story_plan_id": story_plan.plan_id,
         "story_plan_revision": story_plan.plan_revision,
-        "story_plan_sha256": _compute_story_plan_sha256(story_plan),
+        "story_plan_sha256": compute_story_plan_sha256(
+            story_plan,
+            execution_mode=config.execution_mode,
+        ),
         "prompt_versions": prompt_versions,
         "prompt_hashes": prompt_hashes,
         "provider_name": provider_name,
@@ -376,6 +407,21 @@ def build_experiment_manifest(
             "provider_tier": provider_tier,
         },
     }
+    if config.execution_mode != RuntimeExecutionMode.B0:
+        eff_budget = config.turn_budget_config or resolve_default_turn_budget_config(
+            config.execution_mode
+        )
+        eff_aborts = resolve_session_abort_thresholds(config)
+        manifest["execution_mode"] = config.execution_mode.value
+        manifest["turn_budget_config"] = (
+            eff_budget.model_dump(mode="json") if eff_budget is not None else None
+        )
+        manifest["session_abort_thresholds"] = eff_aborts.model_dump(mode="json")
+        manifest["session_max_http_requests"] = config.session_max_http_requests
+        if eff_budget is not None:
+            manifest["rewrite_budget"] = eff_budget.max_rewrite_retries
+        if session_abort_summary is not None:
+            manifest["session_abort_summary"] = dict(session_abort_summary)
     return sanitize_mapping_for_artifact(manifest)
 
 

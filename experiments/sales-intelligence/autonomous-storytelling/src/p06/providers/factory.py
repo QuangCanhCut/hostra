@@ -130,6 +130,8 @@ class ProviderFactory:
             "allow_live_client",
             "live_http_client",
             "max_requests",
+            "max_http_retries",
+            "e04_strict_retries",
         }
         runtime_args: dict[str, Any] = {}
         for key, value in overrides.items():
@@ -290,6 +292,22 @@ class ProviderFactory:
         except ValidationError as exc:
             raise ProviderConfigError(f"Cấu hình Gemini không hợp lệ: {exc}") from exc
 
+        raw_max_http_retries = runtime_args.get("max_http_retries")
+        max_http_retries = 0 if raw_max_http_retries is None else raw_max_http_retries
+        if (
+            isinstance(max_http_retries, bool)
+            or not isinstance(max_http_retries, int)
+            or max_http_retries < 0
+        ):
+            raise ProviderConfigError(
+                f"max_http_retries phải là số nguyên không âm, nhận được {max_http_retries!r}."
+            )
+        if bool(runtime_args.get("e04_strict_retries", False)) and max_http_retries != 0:
+            raise ProviderConfigError(
+                f"Chế độ E04 nghiêm ngặt (e04_strict_retries=True) bắt buộc max_http_retries == 0, "
+                f"nhận được {max_http_retries}."
+            )
+
         client = runtime_args.get("client")
         if client is None and bool(runtime_args.get("allow_live_client", False)):
             client = GeminiRestClient(
@@ -298,10 +316,18 @@ class ProviderFactory:
                 thinking_level=gemini_config.thinking_level,
                 min_request_interval_sec=gemini_config.min_request_interval_sec,
                 max_requests=runtime_args.get("max_requests"),
+                max_http_retries=max_http_retries,
                 http_client=runtime_args.get("live_http_client"),
             )
 
-        return GeminiAPIProvider(
+        provider = GeminiAPIProvider(
             config=gemini_config,
             client=client,
         )
+        if bool(runtime_args.get("e04_strict_retries", False)) and client is not None:
+            if not provider.provider_capabilities().max_http_retries_enforced_zero:
+                raise ProviderConfigError(
+                    "Chế độ E04 nghiêm ngặt (e04_strict_retries=True) yêu cầu client tùy biến "
+                    "phải chứng minh max_http_retries == 0 (fail-closed)."
+                )
+        return provider

@@ -27,6 +27,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
+import json
 import re
 import sys
 import threading
@@ -397,6 +398,8 @@ class P05KnowledgeAdapter(KnowledgeVerifierPort):
         self._echo_guard = ProhibitedEchoGuard(
             extra_prohibited_phrases=self._p05_gate.DEFAULT_PROHIBITED_PHRASES
         )
+        # Khóa đọc hợp tác nội bộ tiến trình bảo vệ ảnh chụp nguyên tử `capture_raw_sku_snapshot()`.
+        self._snapshot_read_lock = threading.RLock()
 
     @classmethod
     def from_seed_file(
@@ -421,32 +424,12 @@ class P05KnowledgeAdapter(KnowledgeVerifierPort):
             p05_dir=resolved_dir,
         )
 
-    def get_sku_evidence(
+    def _read_and_validate_raw_records_locked(
         self,
         tenant_id: str,
         sku_id: str,
-        at_time: Optional[datetime] = None,
-    ) -> SkuEvidenceView:
-        """Truy xuất bản chụp tri thức chỉ-đọc cho một SKU kèm kiểm tra cô lập tenant và eligibility.
-
-        Lý do thiết kế (Fail-closed): Nếu thiếu SKU sẽ ném `KeyError`; nếu lệch `tenant_id`
-        sẽ ném `PermissionError`; nếu `ProductFact` chứa dấu hiệu prompt injection sẽ ném `ValueError`;
-        nếu `ProductFact` hết hạn hoặc chưa đến ngày hiệu lực sẽ đánh dấu `is_eligible=False`;
-        và mọi `EvidenceChunk` chứa prompt injection sẽ bị loại khỏi `approved_chunks`.
-
-        Args:
-            tenant_id: Mã tenant yêu cầu dữ liệu.
-            sku_id: Mã SKU cần truy xuất.
-            at_time: Mốc thời gian kiểm tra hiệu lực (`valid_from..valid_until`, mặc định UTC hiện tại).
-
-        Returns:
-            SkuEvidenceView: Bản chụp tri thức và trạng thái điều kiện hiện hành.
-
-        Raises:
-            KeyError: Nếu không tồn tại `ProductFact` hoặc `EligibilitySnapshot` cho `sku_id`.
-            PermissionError: Nếu `tenant_id` không khớp với dữ liệu sở hữu SKU.
-            ValueError: Nếu các trường văn bản của `ProductFact` có dấu hiệu prompt injection.
-        """
+    ) -> tuple[Any, Any, list[Any], list[Any]]:
+        """Đọc và xác thực quyền sở hữu tenant cùng độ sạch injection của bộ bản ghi P05."""
         fact = self._store.facts.get(sku_id)
         elig = self._store.eligibilities.get(sku_id)
         if fact is None or elig is None:
@@ -463,7 +446,30 @@ class P05KnowledgeAdapter(KnowledgeVerifierPort):
                 f"ProductFact của SKU '{sku_id}' chứa dấu hiệu prompt injection ({fact_inj})."
             )
 
-        check_ts = at_time if at_time is not None else datetime.now(timezone.utc)
+        sku_chunks = [
+            chunk
+            for chunk in self._store.chunks.values()
+            if chunk.tenant_id == tenant_id and chunk.sku_id == sku_id
+        ]
+        sku_claims = [
+            claim
+            for claim in self._store.claims
+            if claim.tenant_id == tenant_id and claim.sku_id == sku_id
+        ]
+        return fact, elig, sku_chunks, sku_claims
+
+    def _build_sku_evidence_view_from_records(
+        self,
+        *,
+        tenant_id: str,
+        sku_id: str,
+        fact: Any,
+        elig: Any,
+        sku_chunks: Sequence[Any],
+        sku_claims: Sequence[Any],
+        check_ts: datetime,
+    ) -> SkuEvidenceView:
+        """Dựng `SkuEvidenceView` từ bộ bản ghi đã đọc (chỉ sử dụng đúng bản ghi đầu vào)."""
         ineligible_reasons: list[str] = []
         if fact.approval_status != self._p05_schemas.ApprovalStatus.APPROVED:
             ineligible_reasons.append("UNAPPROVED_FACT")
@@ -482,7 +488,7 @@ class P05KnowledgeAdapter(KnowledgeVerifierPort):
                 "section": chunk.section,
                 "content": chunk.content,
             }
-            for chunk in self._store.chunks.values()
+            for chunk in sku_chunks
             if (
                 chunk.tenant_id == tenant_id
                 and chunk.sku_id == sku_id
@@ -494,7 +500,7 @@ class P05KnowledgeAdapter(KnowledgeVerifierPort):
 
         allowed_claims: list[dict[str, Any]] = []
         prohibited_claims: list[str] = []
-        for claim in self._store.claims:
+        for claim in sku_claims:
             if (
                 claim.tenant_id != tenant_id
                 or claim.sku_id != sku_id
@@ -545,6 +551,175 @@ class P05KnowledgeAdapter(KnowledgeVerifierPort):
             prohibited_claims=tuple(prohibited_claims),
             is_eligible=(len(ineligible_reasons) == 0),
             ineligible_reasons=tuple(ineligible_reasons),
+        )
+
+    @staticmethod
+    def compute_raw_records_digest(
+        *,
+        fact: Any,
+        eligibility: Any,
+        chunks: Sequence[Any],
+        claims: Sequence[Any],
+    ) -> str:
+        """Tính SHA-256 tất định của toàn bộ hồ sơ P05 để phát hiện drift nội dung không tăng version."""
+        chunk_items = sorted(
+            (ch.model_dump(mode="json") for ch in chunks),
+            key=lambda item: (str(item.get("evidence_id", "")), json.dumps(item, sort_keys=True, ensure_ascii=False)),
+        )
+        claim_items = sorted(
+            (cl.model_dump(mode="json") for cl in claims),
+            key=lambda item: (str(item.get("claim_id", "")), json.dumps(item, sort_keys=True, ensure_ascii=False)),
+        )
+        payload = {
+            "fact": fact.model_dump(mode="json"),
+            "eligibility": eligibility.model_dump(mode="json"),
+            "chunks": chunk_items,
+            "claims": claim_items,
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def probe_sku_store_state(
+        self,
+        tenant_id: str,
+        sku_id: str,
+    ) -> tuple[tuple[int, int, int], str]:
+        """Đọc nhanh vector phiên bản và SHA-256 nội dung hiện tại trên store để kiểm tra drift."""
+        with self._snapshot_read_lock:
+            fact, elig, sku_chunks, sku_claims = self._read_and_validate_raw_records_locked(
+                tenant_id, sku_id
+            )
+            version_vector = (
+                int(fact.knowledge_version),
+                int(elig.ocop_version),
+                int(elig.rights_version),
+            )
+            digest = self.compute_raw_records_digest(
+                fact=fact,
+                eligibility=elig,
+                chunks=sku_chunks,
+                claims=sku_claims,
+            )
+            return version_vector, digest
+
+    def read_catalog_entity_info(
+        self,
+        tenant_id: str,
+        sku_id: str,
+    ) -> tuple[str, str]:
+        """Đọc `(sku_id, sku_name)` của một SKU thuộc danh mục, kiểm tra tồn tại và cô lập tenant."""
+        with self._snapshot_read_lock:
+            fact = self._store.facts.get(sku_id)
+            elig = self._store.eligibilities.get(sku_id)
+            if fact is None or elig is None:
+                raise KeyError(
+                    f"Không tìm thấy dữ liệu danh mục cho SKU '{sku_id}' trong kho tri thức."
+                )
+            if fact.tenant_id != tenant_id or elig.tenant_id != tenant_id:
+                raise PermissionError(
+                    f"Từ chối truy cập chéo tenant khi đọc danh mục SKU '{sku_id}' (yêu cầu từ '{tenant_id}')."
+                )
+            return fact.sku_id, fact.sku_name
+
+    def capture_raw_sku_snapshot(
+        self,
+        tenant_id: str,
+        sku_id: str,
+        *,
+        at_time: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """Chụp bản sao sâu nguyên tử `(fact, eligibility, chunks, claims)` và `SkuEvidenceView` (`CR-T06-01`).
+
+        Lý do thiết kế: Giữ nguyên toàn bộ `chunks` và `claims` (gồm cả `PROHIBITED` claims và
+        mọi `approval_status` thực tế) để tầng T03/T04 đánh giá đầy đủ mà không làm mất metadata,
+        đồng thời dựng `SkuEvidenceView` từ chính bản sao sâu vừa chụp để tránh đọc hai lần.
+
+        Args:
+            tenant_id: Mã tenant sở hữu SKU.
+            sku_id: Mã SKU mục tiêu.
+            at_time: Mốc thời gian kiểm tra hiệu lực (`valid_from..valid_until`, mặc định UTC hiện tại).
+
+        Returns:
+            dict[str, Any]: Từ điển chứa `view`, `fact`, `eligibility`, `chunks`, `claims`,
+                `version_vector` và `at_time`.
+        """
+        check_ts = _ensure_utc(at_time) if at_time is not None else datetime.now(timezone.utc)
+        with self._snapshot_read_lock:
+            fact, elig, sku_chunks, sku_claims = self._read_and_validate_raw_records_locked(
+                tenant_id, sku_id
+            )
+            fact_copy = copy.deepcopy(fact)
+            elig_copy = copy.deepcopy(elig)
+            chunks_copy = tuple(copy.deepcopy(ch) for ch in sku_chunks)
+            claims_copy = tuple(copy.deepcopy(cl) for cl in sku_claims)
+
+        view = self._build_sku_evidence_view_from_records(
+            tenant_id=tenant_id,
+            sku_id=sku_id,
+            fact=fact_copy,
+            elig=elig_copy,
+            sku_chunks=chunks_copy,
+            sku_claims=claims_copy,
+            check_ts=check_ts,
+        )
+        return {
+            "view": view,
+            "fact": fact_copy,
+            "eligibility": elig_copy,
+            "chunks": chunks_copy,
+            "claims": claims_copy,
+            "version_vector": (
+                fact_copy.knowledge_version,
+                elig_copy.ocop_version,
+                elig_copy.rights_version,
+            ),
+            "at_time": check_ts,
+        }
+
+    def get_sku_evidence(
+        self,
+        tenant_id: str,
+        sku_id: str,
+        at_time: Optional[datetime] = None,
+    ) -> SkuEvidenceView:
+        """Truy xuất bản chụp tri thức chỉ-đọc cho một SKU kèm kiểm tra cô lập tenant và eligibility.
+
+        Lý do thiết kế (Fail-closed): Nếu thiếu SKU sẽ ném `KeyError`; nếu lệch `tenant_id`
+        sẽ ném `PermissionError`; nếu `ProductFact` chứa dấu hiệu prompt injection sẽ ném `ValueError`;
+        nếu `ProductFact` hết hạn hoặc chưa đến ngày hiệu lực sẽ đánh dấu `is_eligible=False`;
+        và mọi `EvidenceChunk` chứa prompt injection sẽ bị loại khỏi `approved_chunks`.
+
+        Args:
+            tenant_id: Mã tenant yêu cầu dữ liệu.
+            sku_id: Mã SKU cần truy xuất.
+            at_time: Mốc thời gian kiểm tra hiệu lực (`valid_from..valid_until`, mặc định UTC hiện tại).
+
+        Returns:
+            SkuEvidenceView: Bản chụp tri thức và trạng thái điều kiện hiện hành.
+
+        Raises:
+            KeyError: Nếu không tồn tại `ProductFact` hoặc `EligibilitySnapshot` cho `sku_id`.
+            PermissionError: Nếu `tenant_id` không khớp với dữ liệu sở hữu SKU.
+            ValueError: Nếu các trường văn bản của `ProductFact` có dấu hiệu prompt injection.
+        """
+        check_ts = at_time if at_time is not None else datetime.now(timezone.utc)
+        with self._snapshot_read_lock:
+            fact, elig, sku_chunks, sku_claims = self._read_and_validate_raw_records_locked(
+                tenant_id, sku_id
+            )
+            fact_copy = copy.deepcopy(fact)
+            elig_copy = copy.deepcopy(elig)
+            chunks_copy = tuple(copy.deepcopy(ch) for ch in sku_chunks)
+            claims_copy = tuple(copy.deepcopy(cl) for cl in sku_claims)
+
+        return self._build_sku_evidence_view_from_records(
+            tenant_id=tenant_id,
+            sku_id=sku_id,
+            fact=fact_copy,
+            elig=elig_copy,
+            sku_chunks=chunks_copy,
+            sku_claims=claims_copy,
+            check_ts=check_ts,
         )
 
     def verify_candidate(

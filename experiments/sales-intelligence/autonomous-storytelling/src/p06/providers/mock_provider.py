@@ -31,15 +31,19 @@ from collections import deque
 from enum import Enum
 from typing import Any, Final, Mapping, Optional, Sequence, TypeVar, Union
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from p06.providers.base import (
     GenerationRequest,
     GenerationResult,
     LLMProvider,
     MalformedJsonOutputError,
+    ProviderAttemptFencedError,
+    ProviderCapabilities,
     ProviderConfigError,
     ProviderError,
+    ProviderExecutionConfig,
+    ProviderExecutionControl,
     ProviderTelemetry,
     ProviderTier,
     ProviderTimeoutError,
@@ -47,7 +51,9 @@ from p06.providers.base import (
     SchemaValidationOutputError,
     StrictNonNegFloat,
     TokenUsageSource,
+    TransportDispatchState,
 )
+from p06.schemas.resilience import CallRole
 from p06.schemas.story import NonBlankStr, OptionalNonBlankStr, StrictNonNegInt
 
 OutputT = TypeVar("OutputT", bound=BaseModel)
@@ -101,6 +107,7 @@ class MockResponseStep(BaseModel):
     output_tokens: StrictNonNegInt = DEFAULT_MOCK_OUTPUT_TOKENS
     finish_reason: NonBlankStr = DEFAULT_MOCK_FINISH_REASON
     error_message: OptionalNonBlankStr = None
+    is_injected_fault: Optional[StrictBool] = None
 
 
 class MockLLMProvider(LLMProvider):
@@ -177,6 +184,13 @@ class MockLLMProvider(LLMProvider):
         output_tokens: int,
         finish_reason: str,
         raw_response_valid: bool,
+        call_seq_id: Optional[int] = None,
+        pacing_sleep_ms: Optional[float] = None,
+        provider_call_excluding_pacing_ms: Optional[float] = None,
+        is_injected_fault: Optional[bool] = None,
+        is_actual_http_request: Optional[bool] = None,
+        late_result_discarded: Optional[bool] = None,
+        call_role: CallRole = CallRole.UNKNOWN,
     ) -> ProviderTelemetry:
         """Tạo `ProviderTelemetry` gắn nhãn mô phỏng thống nhất cho mọi kết quả/lỗi."""
         sampling_params: dict[str, Any] = {}
@@ -201,7 +215,30 @@ class MockLLMProvider(LLMProvider):
             raw_response_valid=raw_response_valid,
             sampling_params=sampling_params,
             prompt_version=request.prompt_version,
+            call_seq_id=call_seq_id,
+            pacing_sleep_ms=pacing_sleep_ms,
+            provider_call_excluding_pacing_ms=provider_call_excluding_pacing_ms,
+            is_injected_fault=is_injected_fault,
+            is_actual_http_request=is_actual_http_request,
+            late_result_discarded=late_result_discarded,
+            call_role=call_role,
         )
+
+    def provider_capabilities(self) -> ProviderCapabilities:
+        """Khai báo năng lực E04 cho `MockLLMProvider` (`uses_http=False`, hỗ trợ đầy đủ)."""
+        return ProviderCapabilities(
+            uses_http=False,
+            supports_e04_execution=True,
+            supports_per_call_timeout=True,
+            supports_transport_fencing=True,
+            supports_dispatch_observation=True,
+            supports_pacing_telemetry=True,
+            max_http_retries_enforced_zero=True,
+        )
+
+    def estimate_projected_pacing_sec(self) -> float:
+        """`MockLLMProvider` không có giãn nhịp HTTP nên trả về `0.0`."""
+        return 0.0
 
     def _select_seeded_variant(
         self,
@@ -309,6 +346,107 @@ class MockLLMProvider(LLMProvider):
             return json.dumps(payload, ensure_ascii=False)
         return payload
 
+    def _execute_step(
+        self,
+        step: MockResponseStep,
+        request: GenerationRequest,
+        output_schema: type[OutputT],
+        telemetry_builder: Any,
+        *,
+        dispatch_state: Optional[TransportDispatchState] = None,
+        attempt_id: Optional[str] = None,
+    ) -> GenerationResult[OutputT]:
+        """Thực thi một `MockResponseStep` đã chọn và gắn đúng ngoại lệ/telemetry."""
+        if step.behavior == MockBehavior.TIMEOUT:
+            raise ProviderTimeoutError(
+                step.error_message or "MockLLMProvider mô phỏng lỗi hết thời gian chờ (TIMEOUT).",
+                telemetry=telemetry_builder(False),
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+            )
+
+        if step.behavior == MockBehavior.PROVIDER_FAILURE:
+            raise ProviderTransportError(
+                step.error_message
+                or "MockLLMProvider mô phỏng lỗi giao vận/dịch vụ (PROVIDER_FAILURE).",
+                telemetry=telemetry_builder(False),
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+            )
+
+        if step.behavior == MockBehavior.MALFORMED_JSON:
+            raw_text = (
+                step.payload
+                if isinstance(step.payload, str)
+                else _DEFAULT_MALFORMED_PAYLOAD
+            )
+            try:
+                if isinstance(step.payload, str):
+                    self._parse_and_validate_json(raw_text, output_schema, telemetry_builder)
+            except SchemaValidationOutputError as exc:
+                raise MalformedJsonOutputError(
+                    step.error_message
+                    or "MockBehavior.MALFORMED_JSON bắt buộc kích hoạt lỗi JSON không hợp lệ.",
+                    telemetry=telemetry_builder(False),
+                    dispatch_state=dispatch_state,
+                    attempt_id=attempt_id,
+                ) from exc
+            raise MalformedJsonOutputError(
+                step.error_message
+                or "MockBehavior.MALFORMED_JSON bắt buộc kích hoạt lỗi JSON không hợp lệ.",
+                telemetry=telemetry_builder(False),
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+            )
+
+        if step.behavior == MockBehavior.INVALID_SCHEMA:
+            raw_text = (
+                self._serialize_payload(step.payload)
+                if step.payload is not None
+                else _DEFAULT_INVALID_SCHEMA_PAYLOAD
+            )
+            try:
+                self._parse_and_validate_json(raw_text, output_schema, telemetry_builder)
+            except ProviderError as exc:
+                raise type(exc)(
+                    str(exc),
+                    telemetry=exc.telemetry,
+                    dispatch_state=dispatch_state,
+                    attempt_id=attempt_id,
+                ) from exc
+            raise SchemaValidationOutputError(
+                step.error_message
+                or "MockBehavior.INVALID_SCHEMA bắt buộc kích hoạt lỗi vi phạm schema.",
+                telemetry=telemetry_builder(False),
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+            )
+
+        # Nhánh MockBehavior.VALID_JSON: bắt buộc có payload tường minh, cấm tự bịa nội dung.
+        if step.payload is None:
+            raise ProviderConfigError(
+                "MockBehavior.VALID_JSON yêu cầu payload tường minh, không được để None.",
+                telemetry=telemetry_builder(False),
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+            )
+
+        raw_text = self._serialize_payload(step.payload)
+        try:
+            parsed = self._parse_and_validate_json(raw_text, output_schema, telemetry_builder)
+        except ProviderError as exc:
+            raise type(exc)(
+                str(exc),
+                telemetry=exc.telemetry,
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+            ) from exc
+        return GenerationResult[OutputT](
+            parsed_output=parsed,
+            raw_text=raw_text,
+            telemetry=telemetry_builder(True),
+        )
+
     def generate_structured(
         self,
         request: GenerationRequest,
@@ -342,64 +480,91 @@ class MockLLMProvider(LLMProvider):
                 raw_response_valid=valid,
             )
 
-        if step.behavior == MockBehavior.TIMEOUT:
-            raise ProviderTimeoutError(
-                step.error_message or "MockLLMProvider mô phỏng lỗi hết thời gian chờ (TIMEOUT).",
-                telemetry=_telemetry_for(False),
+        return self._execute_step(step, request, output_schema, _telemetry_for)
+
+    def generate_structured_e04(
+        self,
+        request: GenerationRequest,
+        output_schema: type[OutputT],
+        *,
+        execution_config: ProviderExecutionConfig,
+        execution_control: ProviderExecutionControl,
+    ) -> GenerationResult[OutputT]:
+        """Thực thi `MockLLMProvider` theo hợp đồng E04 với telemetry đầy đủ và kiểm tra fence."""
+        if execution_control.fence.is_fenced:
+            fenced_telemetry = self._build_telemetry(
+                request=request,
+                latency_ms=0.0,
+                input_tokens=0,
+                output_tokens=0,
+                finish_reason="fenced_before_dispatch",
+                raw_response_valid=False,
+                call_seq_id=execution_config.call_seq_id,
+                pacing_sleep_ms=0.0,
+                provider_call_excluding_pacing_ms=0.0,
+                is_injected_fault=None,
+                is_actual_http_request=False,
+                late_result_discarded=True,
+                call_role=execution_config.call_role,
+            )
+            raise ProviderAttemptFencedError(
+                f"Mock attempt '{execution_config.attempt_id}' đã bị fence trước khi lấy bước mô phỏng.",
+                telemetry=fenced_telemetry,
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
             )
 
-        if step.behavior == MockBehavior.PROVIDER_FAILURE:
-            raise ProviderTransportError(
-                step.error_message
-                or "MockLLMProvider mô phỏng lỗi giao vận/dịch vụ (PROVIDER_FAILURE).",
-                telemetry=_telemetry_for(False),
+        try:
+            step = self._resolve_next_step(request, output_schema)
+        except ProviderError as exc:
+            base_tel = exc.telemetry
+            err_telemetry = self._build_telemetry(
+                request=request,
+                latency_ms=base_tel.latency_ms if base_tel is not None else 0.0,
+                input_tokens=base_tel.input_tokens if base_tel is not None else 0,
+                output_tokens=base_tel.output_tokens if base_tel is not None else 0,
+                finish_reason=base_tel.finish_reason if base_tel is not None else "mock_error",
+                raw_response_valid=False,
+                call_seq_id=execution_config.call_seq_id,
+                pacing_sleep_ms=0.0,
+                provider_call_excluding_pacing_ms=(
+                    base_tel.latency_ms if base_tel is not None else 0.0
+                ),
+                is_injected_fault=None,
+                is_actual_http_request=False,
+                late_result_discarded=execution_control.fence.is_fenced,
+                call_role=execution_config.call_role,
+            )
+            raise type(exc)(
+                str(exc),
+                telemetry=err_telemetry,
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            ) from exc
+
+        def _e04_telemetry_for(valid: bool) -> ProviderTelemetry:
+            return self._build_telemetry(
+                request=request,
+                latency_ms=step.latency_ms,
+                input_tokens=step.input_tokens,
+                output_tokens=step.output_tokens,
+                finish_reason=step.finish_reason,
+                raw_response_valid=valid,
+                call_seq_id=execution_config.call_seq_id,
+                pacing_sleep_ms=0.0,
+                provider_call_excluding_pacing_ms=step.latency_ms,
+                # Bảo toàn None nếu step chưa cấu hình is_injected_fault; không tự suy diễn lỗi mock là fault tiêm.
+                is_injected_fault=step.is_injected_fault,
+                is_actual_http_request=False,
+                late_result_discarded=execution_control.fence.is_fenced,
+                call_role=execution_config.call_role,
             )
 
-        if step.behavior == MockBehavior.MALFORMED_JSON:
-            raw_text = (
-                step.payload
-                if isinstance(step.payload, str)
-                else _DEFAULT_MALFORMED_PAYLOAD
-            )
-            try:
-                if isinstance(step.payload, str):
-                    self._parse_and_validate_json(raw_text, output_schema, _telemetry_for)
-            except SchemaValidationOutputError as exc:
-                raise MalformedJsonOutputError(
-                    step.error_message
-                    or "MockBehavior.MALFORMED_JSON bắt buộc kích hoạt lỗi JSON không hợp lệ.",
-                    telemetry=_telemetry_for(False),
-                ) from exc
-            raise MalformedJsonOutputError(
-                step.error_message
-                or "MockBehavior.MALFORMED_JSON bắt buộc kích hoạt lỗi JSON không hợp lệ.",
-                telemetry=_telemetry_for(False),
-            )
-
-        if step.behavior == MockBehavior.INVALID_SCHEMA:
-            raw_text = (
-                self._serialize_payload(step.payload)
-                if step.payload is not None
-                else _DEFAULT_INVALID_SCHEMA_PAYLOAD
-            )
-            self._parse_and_validate_json(raw_text, output_schema, _telemetry_for)
-            raise SchemaValidationOutputError(
-                step.error_message
-                or "MockBehavior.INVALID_SCHEMA bắt buộc kích hoạt lỗi vi phạm schema.",
-                telemetry=_telemetry_for(False),
-            )
-
-        # Nhánh MockBehavior.VALID_JSON: bắt buộc có payload tường minh, cấm tự bịa nội dung.
-        if step.payload is None:
-            raise ProviderConfigError(
-                "MockBehavior.VALID_JSON yêu cầu payload tường minh, không được để None.",
-                telemetry=_telemetry_for(False),
-            )
-
-        raw_text = self._serialize_payload(step.payload)
-        parsed = self._parse_and_validate_json(raw_text, output_schema, _telemetry_for)
-        return GenerationResult[OutputT](
-            parsed_output=parsed,
-            raw_text=raw_text,
-            telemetry=_telemetry_for(True),
+        return self._execute_step(
+            step,
+            request,
+            output_schema,
+            _e04_telemetry_for,
+            dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+            attempt_id=execution_config.attempt_id,
         )

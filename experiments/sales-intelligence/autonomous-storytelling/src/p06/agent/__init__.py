@@ -1,8 +1,25 @@
-"""Gói điều phối đồ thị LangGraph 8 node cho luồng kể chuyện tự động P06 (`agent/`)."""
+"""Gói điều phối đồ thị LangGraph cho luồng kể chuyện tự động P06 (`agent/`)."""
 
 from __future__ import annotations
 
 from p06.agent.deps import AgentTurnResult, GraphRuntimeDeps, TurnExecutionContext
+from p06.agent.e04 import (
+    E04_CANONICAL_NODES,
+    E04ClassifiedFailure,
+    E04FailureClassifier,
+    E04FailurePriority,
+    E04GraphRuntimeDeps,
+    E04GuardrailCheckBundle,
+    E04P05VerificationOutcome,
+    E04PreDispatchOutcome,
+    E04TurnExecutionContext,
+    E04VerificationPipeline,
+    PendingRetryRequest,
+    build_e04_storytelling_graph,
+    compute_e04_node_bound,
+    compute_e04_recursion_limit,
+    run_e04_storytelling_turn,
+)
 from p06.agent.graph import build_storytelling_graph, run_storytelling_turn
 from p06.agent.routing import (
     NODE_BOUNDED_REWRITE,
@@ -23,9 +40,24 @@ from p06.agent.routing import (
 
 __all__ = [
     "AgentTurnResult",
+    "E04_CANONICAL_NODES",
+    "E04ClassifiedFailure",
+    "E04FailureClassifier",
+    "E04FailurePriority",
+    "E04GraphRuntimeDeps",
+    "E04GuardrailCheckBundle",
+    "E04P05VerificationOutcome",
+    "E04PreDispatchOutcome",
+    "E04TurnExecutionContext",
+    "E04VerificationPipeline",
     "GraphRuntimeDeps",
+    "PendingRetryRequest",
     "TurnExecutionContext",
+    "build_e04_storytelling_graph",
     "build_storytelling_graph",
+    "compute_e04_node_bound",
+    "compute_e04_recursion_limit",
+    "run_e04_storytelling_turn",
     "run_storytelling_turn",
     "NODE_LOAD_CONTEXT",
     "NODE_PLAN_CHUNK",

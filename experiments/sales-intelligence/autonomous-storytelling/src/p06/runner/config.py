@@ -40,6 +40,7 @@ from p06.providers.base import (
     StrictNonNegFloat,
     StrictPositiveFloat,
 )
+from p06.schemas.resilience import SessionAbortThresholds, TurnBudgetConfig
 from p06.schemas.state import (
     DEFAULT_MAX_REWRITE_RETRIES,
     DEFAULT_PLAYED_HISTORY_WINDOW,
@@ -173,6 +174,33 @@ class ExperimentMethod(str, Enum):
     LANGGRAPH = "langgraph_structured_story"
 
 
+class RuntimeExecutionMode(str, Enum):
+    """Chế độ thực thi cô lập B0 lịch sử và các chế độ E04 mới (`GA-T06-08`)."""
+
+    B0 = "B0"
+    B1 = "B1"
+    C1 = "C1"
+    C2 = "C2"
+    C1_ABLATION = "C1_ablation"
+
+
+def resolve_default_turn_budget_config(
+    execution_mode: RuntimeExecutionMode,
+) -> Optional[TurnBudgetConfig]:
+    """Trả về `TurnBudgetConfig` mặc định theo chế độ (`None` cho `B0` lịch sử)."""
+    if execution_mode == RuntimeExecutionMode.B0:
+        return None
+    if execution_mode == RuntimeExecutionMode.B1:
+        return TurnBudgetConfig.b1_offline()
+    if execution_mode == RuntimeExecutionMode.C1:
+        return TurnBudgetConfig.c1_research_default()
+    if execution_mode == RuntimeExecutionMode.C2:
+        return TurnBudgetConfig.c2_research_default()
+    if execution_mode == RuntimeExecutionMode.C1_ABLATION:
+        return TurnBudgetConfig.c1_ablation_research_default()
+    raise ValueError(f"RuntimeExecutionMode không được hỗ trợ: {execution_mode!r}.")
+
+
 class RunTerminationReason(str, Enum):
     """Lý do dừng phiên chạy thực nghiệm được ghi nhận tường minh vào manifest."""
 
@@ -181,6 +209,8 @@ class RunTerminationReason(str, Enum):
     TIME_BUDGET_EXHAUSTED = "TIME_BUDGET_EXHAUSTED"
     MAX_TURNS_REACHED = "MAX_TURNS_REACHED"
     MAX_CONSECUTIVE_ABORTS = "MAX_CONSECUTIVE_ABORTS"
+    MAX_CONSECUTIVE_INFRA_ABORTS = "MAX_CONSECUTIVE_INFRA_ABORTS"
+    MAX_TOTAL_ABORTS = "MAX_TOTAL_ABORTS"
     BUDGET_LIMIT_REACHED = "BUDGET_LIMIT_REACHED"
     FATAL_ERROR = "FATAL_ERROR"
 
@@ -291,6 +321,10 @@ class ExperimentRunConfig(BaseModel):
     output_dir: Path
     allow_live_provider: StrictBool = False
     repetition_config: RepetitionConfig = Field(default_factory=RepetitionConfig)
+    execution_mode: RuntimeExecutionMode = RuntimeExecutionMode.B0
+    turn_budget_config: Optional[TurnBudgetConfig] = None
+    session_abort_thresholds: Optional[SessionAbortThresholds] = None
+    session_max_http_requests: Optional[StrictPositiveInt] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -360,7 +394,53 @@ class ExperimentRunConfig(BaseModel):
                     f"nên history_window bắt buộc phải là None, nhận được {self.history_window}."
                 )
 
+        if self.execution_mode == RuntimeExecutionMode.B0:
+            if (
+                self.turn_budget_config is not None
+                or self.session_abort_thresholds is not None
+                or self.session_max_http_requests is not None
+            ):
+                raise ValueError(
+                    "Chế độ lịch sử B0 không được truyền turn_budget_config, "
+                    "session_abort_thresholds hoặc session_max_http_requests."
+                )
+        else:
+            if self.method != ExperimentMethod.LANGGRAPH:
+                raise ValueError(
+                    f"Chế độ E04 '{self.execution_mode.value}' chỉ hỗ trợ phương pháp "
+                    f"'{ExperimentMethod.LANGGRAPH.value}', nhận được '{self.method.value}'."
+                )
+            if self.session_abort_thresholds is not None:
+                if "max_consecutive_aborts" in self.model_fields_set:
+                    if (
+                        self.max_consecutive_aborts
+                        != self.session_abort_thresholds.max_consecutive_logic_aborts
+                    ):
+                        raise ValueError(
+                            f"Xung đột ngưỡng abort: max_consecutive_aborts={self.max_consecutive_aborts} "
+                            f"lệch với session_abort_thresholds.max_consecutive_logic_aborts="
+                            f"{self.session_abort_thresholds.max_consecutive_logic_aborts}."
+                        )
+                else:
+                    object.__setattr__(
+                        self,
+                        "max_consecutive_aborts",
+                        self.session_abort_thresholds.max_consecutive_logic_aborts,
+                    )
+
         return self
+
+
+def resolve_session_abort_thresholds(config: ExperimentRunConfig) -> SessionAbortThresholds:
+    """Giải quyết `SessionAbortThresholds` chuẩn từ cấu hình phiên, tôn trọng `max_consecutive_aborts`."""
+    if config.session_abort_thresholds is not None:
+        return config.session_abort_thresholds
+    logic_cap = int(config.max_consecutive_aborts)
+    return SessionAbortThresholds(
+        max_consecutive_logic_aborts=logic_cap,
+        max_consecutive_infra_aborts=3,
+        max_total_session_aborts=max(6, logic_cap),
+    )
 
 
 def load_experiment_run_config(
@@ -381,12 +461,16 @@ def load_experiment_run_config(
     max_rewrite_retries: Optional[int] = None,
     target_duration_sec: Optional[float] = None,
     max_turns: int = DEFAULT_MAX_TURNS,
-    max_consecutive_aborts: int = DEFAULT_MAX_CONSECUTIVE_ABORTS,
+    max_consecutive_aborts: Optional[int] = None,
     max_llm_calls: Optional[int] = None,
     max_estimated_cost_usd: Optional[float] = None,
     output_dir: Optional[Path] = None,
     allow_live_provider: bool = False,
     repetition_config: Optional[RepetitionConfig] = None,
+    execution_mode: RuntimeExecutionMode | str = RuntimeExecutionMode.B0,
+    turn_budget_config: Optional[TurnBudgetConfig] = None,
+    session_abort_thresholds: Optional[SessionAbortThresholds] = None,
+    session_max_http_requests: Optional[int] = None,
 ) -> ExperimentRunConfig:
     """Nạp cấu hình thực nghiệm từ YAML mặc định, YAML thí nghiệm và YAML mô hình kèm Offline Guard.
 
@@ -422,6 +506,11 @@ def load_experiment_run_config(
 
     resolved_method = (
         method if isinstance(method, ExperimentMethod) else ExperimentMethod(method.strip())
+    )
+    resolved_exec_mode = (
+        execution_mode
+        if isinstance(execution_mode, RuntimeExecutionMode)
+        else RuntimeExecutionMode(execution_mode.strip())
     )
     normalized_provider = provider.strip().lower() if isinstance(provider, str) else ""
     if normalized_provider not in SUPPORTED_PROVIDERS:
@@ -542,6 +631,11 @@ def load_experiment_run_config(
         else DEFAULT_RUNS_OUTPUT_DIR.resolve()
     )
 
+    resolved_max_consecutive_aborts_kwargs: dict[str, int] = (
+        {"max_consecutive_aborts": max_consecutive_aborts}
+        if max_consecutive_aborts is not None
+        else {}
+    )
     return ExperimentRunConfig(
         experiment_id=experiment_id,
         dataset_profile=dataset_profile.strip(),
@@ -558,12 +652,16 @@ def load_experiment_run_config(
         max_rewrite_retries=resolved_max_retries,
         target_duration_sec=resolved_target_duration,
         max_turns=max_turns,
-        max_consecutive_aborts=max_consecutive_aborts,
+        **resolved_max_consecutive_aborts_kwargs,
         max_llm_calls=max_llm_calls,
         max_estimated_cost_usd=max_estimated_cost_usd,
         output_dir=resolved_output_dir,
         allow_live_provider=allow_live_provider,
         repetition_config=repetition_config or RepetitionConfig(),
+        execution_mode=resolved_exec_mode,
+        turn_budget_config=turn_budget_config,
+        session_abort_thresholds=session_abort_thresholds,
+        session_max_http_requests=session_max_http_requests,
     )
 
 
@@ -637,4 +735,15 @@ def build_sanitized_config_snapshot(
         "allow_live_provider": config.allow_live_provider,
         "repetition_config": config.repetition_config.model_dump(mode="json"),
     }
+    if config.execution_mode != RuntimeExecutionMode.B0:
+        eff_budget = config.turn_budget_config or resolve_default_turn_budget_config(
+            config.execution_mode
+        )
+        eff_aborts = resolve_session_abort_thresholds(config)
+        raw_snapshot["execution_mode"] = config.execution_mode.value
+        raw_snapshot["turn_budget_config"] = (
+            eff_budget.model_dump(mode="json") if eff_budget is not None else None
+        )
+        raw_snapshot["session_abort_thresholds"] = eff_aborts.model_dump(mode="json")
+        raw_snapshot["session_max_http_requests"] = config.session_max_http_requests
     return sanitize_mapping_for_artifact(raw_snapshot)

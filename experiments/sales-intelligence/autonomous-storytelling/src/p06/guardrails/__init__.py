@@ -18,6 +18,9 @@
 
 from __future__ import annotations
 
+import importlib
+from typing import Any, Final
+
 from p06.guardrails.evidence_attribution import (
     EvidenceAttributionResult,
     TopicObjectiveCheckResult,
@@ -128,6 +131,7 @@ from p06.guardrails.spoken_text_hygiene import (
 __all__ = [
     "AmbiguousPayload",
     "ApprovalMetadataKind",
+    "BoundFallbackCandidate",
     "CatalogEntityMetadata",
     "ClaimRecord",
     "ComparisonOp",
@@ -156,6 +160,11 @@ __all__ = [
     "ExpiryPayload",
     "ExtractedAssertion",
     "FactRecord",
+    "FallbackMaterialBaseline",
+    "FallbackRefreshAudit",
+    "FallbackRefreshService",
+    "FallbackRefreshStageRecord",
+    "FallbackSelectionOutcome",
     "FindingDiagnostic",
     "MeasurementDimension",
     "MeasurementPayload",
@@ -218,4 +227,34 @@ __all__ = [
     "compute_topic_content_fingerprint",
     "validate_draft_evidence_attribution",
     "verify_draft_policy_validation_seal",
+    "verify_fallback_baseline_seal",
 ]
+
+# Nạp lười (PEP 562) các biểu tượng của `fallback_refresh` để ngăn vòng phụ thuộc import khi
+# `adapters/trusted_evidence_bridge.py` nhập trước `p06.guardrails.evidence_conflict_detector`.
+_FALLBACK_REFRESH_EXPORTS: Final[frozenset[str]] = frozenset(
+    {
+        "BoundFallbackCandidate",
+        "FallbackMaterialBaseline",
+        "FallbackRefreshAudit",
+        "FallbackRefreshService",
+        "FallbackRefreshStageRecord",
+        "FallbackSelectionOutcome",
+        "verify_fallback_baseline_seal",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    """Nạp lười các biểu tượng từ `fallback_refresh` khi truy cập từ gốc gói `p06.guardrails`."""
+    if name in _FALLBACK_REFRESH_EXPORTS:
+        refresh_mod = importlib.import_module("p06.guardrails.fallback_refresh")
+        value = getattr(refresh_mod, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """Liệt kê đầy đủ các biểu tượng công khai của `p06.guardrails` kể cả biểu tượng nạp lười."""
+    return sorted(set(globals()) | set(__all__))
