@@ -27,9 +27,11 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Annotated, Any, Callable, Final, Generic, Optional, TypeVar
+from typing import Annotated, Any, Callable, Final, Generic, Literal, Optional, TypeVar
 
 from pydantic import (
     BaseModel,
@@ -296,20 +298,216 @@ class ProviderTelemetry(BaseModel):
         return self
 
 
+class TransportDispatchState(str, Enum):
+    """Trạng thái xác nhận gửi yêu cầu qua tầng giao vận trước rào chắn timeout (`E04-T06`).
+
+    Attributes:
+        NOT_DISPATCHED_CONFIRMED: Đã chốt hàng rào trước khi gửi giao vận (chắc chắn chưa gọi mạng).
+        DISPATCHED_CONFIRMED: Đã xác nhận vượt qua rào chắn để gửi yêu cầu giao vận.
+        DISPATCH_UNKNOWN_FENCED: Hết giờ chờ ở tầng caller khi chưa kịp quan sát ranh giới gửi.
+    """
+
+    NOT_DISPATCHED_CONFIRMED = "NOT_DISPATCHED_CONFIRMED"
+    DISPATCHED_CONFIRMED = "DISPATCHED_CONFIRMED"
+    DISPATCH_UNKNOWN_FENCED = "DISPATCH_UNKNOWN_FENCED"
+
+
+class ProviderCapabilities(BaseModel):
+    """Khai báo năng lực thực thi E04 của một `LLMProvider` (bất biến, fail-closed).
+
+    Lý do thiết kế:
+        Bộ điều phối `E04ProviderCallExecutor` không được phép suy đoán provider có hỗ trợ
+        fencing, per-call timeout hay dùng HTTP hay không; mọi thông số phải khai báo tường minh.
+
+    Attributes:
+        uses_http: `True` nếu provider thực sự phát yêu cầu HTTP ra mạng/cục bộ.
+        supports_e04_execution: `True` nếu provider cài đặt hợp đồng `generate_structured_e04`.
+        supports_per_call_timeout: `True` nếu provider tôn trọng `execution_config.timeout_sec`.
+        supports_transport_fencing: `True` nếu provider kiểm tra `TransportFence` trước dispatch.
+        supports_dispatch_observation: `True` nếu provider báo trạng thái dispatch qua fence/callback.
+        supports_pacing_telemetry: `True` nếu provider đo và gắn `pacing_sleep_ms` trung thực.
+        max_http_retries_enforced_zero: `True` nếu tầng HTTP không tự retry ngầm (`retries == 0`).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    uses_http: StrictBool
+    supports_e04_execution: StrictBool
+    supports_per_call_timeout: StrictBool
+    supports_transport_fencing: StrictBool
+    supports_dispatch_observation: StrictBool
+    supports_pacing_telemetry: StrictBool
+    max_http_retries_enforced_zero: StrictBool
+
+
+class ProviderExecutionConfig(BaseModel):
+    """Cấu hình thực thi bắt buộc cho mỗi lượt gọi `generate_structured_e04` (`E04-T06`).
+
+    Attributes:
+        timeout_sec: Thời gian chờ tối đa (giây) dành riêng cho lượt gọi này.
+        attempt_id: Mã định danh duy nhất của attempt (phục vụ fencing và truy vết).
+        call_seq_id: Số thứ tự cuộc gọi trong phiên/lượt (`>= 0`).
+        call_role: Vai trò logic của cuộc gọi (từ chối `CallRole.UNKNOWN`).
+        e04_opt_in: Cờ xác nhận tham gia giao thức thực thi E04 (bắt buộc là `True`).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    timeout_sec: StrictPositiveFloat
+    attempt_id: NonBlankStr
+    call_seq_id: StrictNonNegInt
+    call_role: CallRole
+    e04_opt_in: Literal[True] = True
+
+    @field_validator("call_role")
+    @classmethod
+    def reject_unknown_call_role(cls, value: CallRole) -> CallRole:
+        """Từ chối `CallRole.UNKNOWN` ở ranh giới thực thi E04 để bảo toàn kế toán ngân sách."""
+        if value == CallRole.UNKNOWN:
+            raise ValueError("ProviderExecutionConfig không chấp nhận call_role=CallRole.UNKNOWN.")
+        return value
+
+    @field_validator("e04_opt_in")
+    @classmethod
+    def enforce_strict_opt_in(cls, value: Any) -> Literal[True]:
+        """Khóa chặt `e04_opt_in` phải là boolean `True` thuần túy."""
+        if value is not True:
+            raise ValueError("ProviderExecutionConfig.e04_opt_in bắt buộc phải là True.")
+        return True
+
+
+class TransportFence:
+    """Hàng rào tuyến tính hóa tranh chấp giữa caller timeout và transport dispatch (`E04-T06`).
+
+    Lý do không dùng Pydantic `BaseModel`:
+        Đây là thực thể đồng bộ hóa runtime chứa `threading.Lock()`, không phục vụ tuần tự hóa.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._fenced: bool = False
+        self._dispatch_committed: bool = False
+        self._dispatch_state: TransportDispatchState = (
+            TransportDispatchState.NOT_DISPATCHED_CONFIRMED
+        )
+
+    @property
+    def is_fenced(self) -> bool:
+        """Cho biết hàng rào đã bị kích hoạt đóng hay chưa."""
+        with self._lock:
+            return self._fenced
+
+    @property
+    def dispatch_committed(self) -> bool:
+        """Cho biết luồng thực thi đã chốt quyền gửi qua tầng giao vận hay chưa."""
+        with self._lock:
+            return self._dispatch_committed
+
+    @property
+    def dispatch_state(self) -> TransportDispatchState:
+        """Trả về trạng thái xác nhận giao vận hiện tại dưới khóa đồng bộ."""
+        with self._lock:
+            return self._dispatch_state
+
+    def try_fence_before_dispatch(self) -> bool:
+        """Thử đóng hàng rào trước khi dispatch được xác nhận.
+
+        Returns:
+            bool: `True` nếu chưa dispatch (đóng hàng rào thành công, bảo đảm `NOT_DISPATCHED_CONFIRMED`);
+                `False` nếu `try_commit_dispatch()` đã chốt trước đó.
+        """
+        with self._lock:
+            self._fenced = True
+            if self._dispatch_committed:
+                return False
+            if self._dispatch_state != TransportDispatchState.DISPATCH_UNKNOWN_FENCED:
+                self._dispatch_state = TransportDispatchState.NOT_DISPATCHED_CONFIRMED
+            return True
+
+    def try_commit_dispatch(self) -> bool:
+        """Thử chốt quyền gửi qua tầng giao vận nếu hàng rào chưa đóng.
+
+        Returns:
+            bool: `True` nếu chốt thành công (`DISPATCHED_CONFIRMED`); `False` nếu đã bị fence trước đó.
+        """
+        with self._lock:
+            if self._fenced:
+                return False
+            self._dispatch_committed = True
+            self._dispatch_state = TransportDispatchState.DISPATCHED_CONFIRMED
+            return True
+
+    def mark_dispatch_unknown(self) -> None:
+        """Đánh dấu trạng thái bất định khi timeout mà provider không hỗ trợ quan sát ranh giới."""
+        with self._lock:
+            self._fenced = True
+            if not self._dispatch_committed:
+                self._dispatch_state = TransportDispatchState.DISPATCH_UNKNOWN_FENCED
+
+
+class ProviderExecutionControl:
+    """Bộ điều khiển runtime tiêm đồng hồ, hàm ngủ và hàng rào vào `generate_structured_e04`.
+
+    Lý do tách riêng khỏi `ProviderExecutionConfig`:
+        Chứa các đối tượng runtime không tuần tự hóa (`TransportFence`, `Callable`) giúp tách biệt
+        cấu hình dữ liệu thuần với cơ chế kiểm soát thời gian và đồng bộ hóa.
+    """
+
+    def __init__(
+        self,
+        fence: Optional[TransportFence] = None,
+        *,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        on_dispatch_committed: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self.fence: TransportFence = fence if fence is not None else TransportFence()
+        self.monotonic_clock: Callable[[], float] = monotonic_clock
+        self.sleep_fn: Callable[[float], None] = sleep_fn
+        self.on_dispatch_committed: Optional[Callable[[], None]] = on_dispatch_committed
+
+    def sleep_respecting_fence(self, seconds: float) -> bool:
+        """Thực hiện chờ `seconds` giây có kiểm tra hàng rào cả trước lẫn sau khi ngủ.
+
+        Args:
+            seconds: Thời lượng cần chờ (giây).
+
+        Returns:
+            bool: `True` nếu không bị fence; `False` nếu đã bị fence trước hoặc trong lúc chờ.
+        """
+        if self.fence.is_fenced:
+            return False
+        if seconds > 0.0:
+            self.sleep_fn(seconds)
+            if self.fence.is_fenced:
+                return False
+        return True
+
+
 class ProviderError(RuntimeError):
     """Ngoại lệ gốc cho toàn bộ lỗi phát sinh tại tầng `LLMProvider`.
 
     Attributes:
         telemetry: Bản ghi `ProviderTelemetry` gắn kèm thời điểm lỗi (nếu có).
+        dispatch_state: Trạng thái xác nhận giao vận tại thời điểm lỗi (nếu có).
+        attempt_id: Mã attempt gắn với lỗi (nếu có).
+        status_code: Mã trạng thái HTTP nếu lỗi xuất phát từ phản hồi HTTP (nếu có).
     """
 
     def __init__(
         self,
         message: str,
         telemetry: Optional[ProviderTelemetry] = None,
+        *,
+        dispatch_state: Optional[TransportDispatchState] = None,
+        attempt_id: Optional[str] = None,
+        status_code: Optional[int] = None,
     ) -> None:
         super().__init__(message)
         self.telemetry: Optional[ProviderTelemetry] = telemetry
+        self.dispatch_state: Optional[TransportDispatchState] = dispatch_state
+        self.attempt_id: Optional[str] = attempt_id
+        self.status_code: Optional[int] = status_code
 
 
 class ProviderConfigError(ProviderError):
@@ -322,6 +520,10 @@ class ProviderAuthError(ProviderError):
 
 class ProviderTimeoutError(ProviderError):
     """Lỗi quá thời gian chờ phản hồi từ LLM provider."""
+
+
+class ProviderAttemptFencedError(ProviderTimeoutError):
+    """Lỗi khi lượt gọi bị hàng rào timeout đóng trước khi hoàn tất hoặc trước khi gửi HTTP."""
 
 
 class ProviderTransportError(ProviderError):
@@ -437,6 +639,55 @@ class LLMProvider(ABC):
         Raises:
             ProviderError: Khi cấu hình, xác thực, kết nối hoặc định dạng đầu ra gặp lỗi.
         """
+
+    def provider_capabilities(self) -> ProviderCapabilities:
+        """Khai báo năng lực thực thi E04 của provider theo mặc định bảo thủ (fail-closed).
+
+        Lý do mặc định `uses_http=True` và `supports_e04_execution=False`:
+            Không bao giờ tự suy đoán một provider chưa khai báo rõ là không dùng HTTP hoặc
+            hỗ trợ per-call timeout / fencing.
+        """
+        return ProviderCapabilities(
+            uses_http=True,
+            supports_e04_execution=False,
+            supports_per_call_timeout=False,
+            supports_transport_fencing=False,
+            supports_dispatch_observation=False,
+            supports_pacing_telemetry=False,
+            max_http_retries_enforced_zero=False,
+        )
+
+    def estimate_projected_pacing_sec(self) -> Optional[float]:
+        """Ước lượng thời gian giãn nhịp tối thiểu (giây) trước lần gọi tiếp theo, hoặc `None` nếu không rõ."""
+        return None
+
+    def generate_structured_e04(
+        self,
+        request: GenerationRequest,
+        output_schema: type[OutputT],
+        *,
+        execution_config: ProviderExecutionConfig,
+        execution_control: ProviderExecutionControl,
+    ) -> GenerationResult[OutputT]:
+        """Thực thi sinh dữ liệu có cấu trúc theo hợp đồng E04 (mặc định từ chối fail-closed).
+
+        Args:
+            request: Yêu cầu sinh dữ liệu đầu vào.
+            output_schema: Lớp Pydantic `BaseModel` đích.
+            execution_config: Cấu hình timeout, attempt_id, call_seq_id và call_role cho E04.
+            execution_control: Bộ điều khiển đồng hồ, hàm ngủ và hàng rào `TransportFence`.
+
+        Returns:
+            GenerationResult[OutputT]: Kết quả kèm `ProviderTelemetry` đầy đủ trường E04.
+
+        Raises:
+            ProviderConfigError: Nếu provider chưa cài đặt hợp đồng thực thi E04.
+        """
+        raise ProviderConfigError(
+            f"PROVIDER_E04_EXECUTION_UNSUPPORTED: Provider '{self.provider_name}' chưa hỗ trợ generate_structured_e04.",
+            dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+            attempt_id=execution_config.attempt_id,
+        )
 
     @staticmethod
     def parse_and_validate_structured(

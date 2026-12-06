@@ -408,6 +408,35 @@ class KnowledgeVerifierPort(ABC):
             CandidateVerificationResult: Kết quả `VERIFIED` hoặc `REJECTED` kèm lý do và chi tiết.
         """
 
+    def capture_raw_sku_snapshot(
+        self,
+        tenant_id: str,
+        sku_id: str,
+        *,
+        at_time: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """Chụp nguyên tử bản sao sâu hồ sơ P05 thô và `SkuEvidenceView` tương ứng (`CR-T06-01`).
+
+        Lý do thiết kế: Giữ tương thích ngược cho mọi mock `KnowledgeVerifierPort` hiện hữu bằng
+        cách không ép `@abstractmethod`; các adapter thực thi đầy đủ (`P05KnowledgeAdapter`) sẽ
+        ghi đè để cung cấp bản sao mất-không-mất-dữ-liệu phục vụ `P05TrustedEvidenceBridge`.
+
+        Args:
+            tenant_id: Mã tenant sở hữu SKU.
+            sku_id: Mã SKU cần chụp bản sao.
+            at_time: Mốc thời gian kiểm tra cửa sổ hiệu lực tùy chọn.
+
+        Returns:
+            dict[str, Any]: Từ điển chứa `view`, `fact`, `eligibility`, `chunks`, `claims`,
+                `version_vector` và `at_time`.
+
+        Raises:
+            NotImplementedError: Nếu cổng cụ thể chưa hỗ trợ chụp bản ghi thô đầy đủ.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} chưa triển khai capture_raw_sku_snapshot()."
+        )
+
 
 class PlaybackAckBusPort(ABC):
     """Cổng trừu tượng mô phỏng/kết nối tới hạ tầng phát sóng P04 để nhận ACK xác nhận phát."""

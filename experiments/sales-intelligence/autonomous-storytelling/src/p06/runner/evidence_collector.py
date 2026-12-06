@@ -43,6 +43,11 @@ from p06.providers.base import ProviderTelemetry, TokenUsageSource
 from p06.runner.config import ExperimentMethod
 from p06.schemas.candidate import SpeechCandidate
 from p06.schemas.events import PlaybackOutcomeStatus
+from p06.schemas.resilience import (
+    DegradationType,
+    PartialMeasuredTokens,
+    VerificationProvenanceRecord,
+)
 from p06.schemas.state import AgentTurnOutcome
 from p06.schemas.story import StoryPlan
 
@@ -83,6 +88,9 @@ class EvidenceCollector:
         self.upfront_script_generation_latency_ms: float = 0.0
         self.total_measured_processing_ms: float = 0.0
         self.simulated_elapsed_sec: float = 0.0
+        self.wall_clock_elapsed_ms: Optional[float] = None
+        self.retry_rewrite_replan_overhead_ms: Optional[float] = None
+        self.partial_measured_tokens: Optional[PartialMeasuredTokens] = None
 
     @property
     def transcript(self) -> tuple[TranscriptEntry, ...]:
@@ -191,6 +199,13 @@ class EvidenceCollector:
             is_wasted=is_wasted,
             error_type=error_type,
             error_message=error_message,
+            call_seq_id=telemetry.call_seq_id,
+            pacing_sleep_ms=telemetry.pacing_sleep_ms,
+            provider_call_excluding_pacing_ms=telemetry.provider_call_excluding_pacing_ms,
+            is_injected_fault=telemetry.is_injected_fault,
+            is_actual_http_request=telemetry.is_actual_http_request,
+            late_result_discarded=telemetry.late_result_discarded,
+            call_role=telemetry.call_role,
         )
         self._provider_calls.append(record)
         return record
@@ -316,6 +331,15 @@ class EvidenceCollector:
         active_sku_id: str,
         turn_result: AgentTurnResult,
         invocation_latency_ms: float,
+        degradation_type: Optional[DegradationType] = None,
+        verification_provenance: Optional[VerificationProvenanceRecord] = None,
+        transient_retries_used: Optional[int] = None,
+        replans_used: Optional[int] = None,
+        logical_calls_used: Optional[int] = None,
+        turn_outcome_override: Optional[AgentTurnOutcome] = None,
+        used_fallback_override: Optional[bool] = None,
+        candidate_id_override: Optional[str] = None,
+        verified_topic_ids_override: Optional[Sequence[str]] = None,
     ) -> GraphTraceRecord:
         """Ghi nhận dấu vết đồ thị và toàn bộ telemetry LLM của một lượt LangGraph.
 
@@ -330,14 +354,36 @@ class EvidenceCollector:
             GraphTraceRecord: Bản ghi dấu vết lượt vừa tạo.
         """
         final_state = turn_result.final_state
-        outcome = final_state.turn_outcome
+        effective_outcome = (
+            turn_outcome_override
+            if turn_outcome_override is not None
+            else final_state.turn_outcome
+        )
+        effective_used_fallback = (
+            used_fallback_override
+            if used_fallback_override is not None
+            else (effective_outcome == AgentTurnOutcome.FALLBACK_PREAPPROVED)
+        )
         verified = final_state.verified_candidate
         proposed_topics = (
             tuple(verified.proposed_coverage.covered_topic_ids)
             if verified is not None
             else ()
         )
-        verified_topics = proposed_topics if outcome == AgentTurnOutcome.VERIFIED_READY else ()
+        verified_topics = (
+            tuple(verified_topic_ids_override)
+            if verified_topic_ids_override is not None
+            else (proposed_topics if effective_outcome == AgentTurnOutcome.VERIFIED_READY else ())
+        )
+        effective_candidate_id = (
+            candidate_id_override
+            if candidate_id_override is not None
+            else (
+                None
+                if effective_outcome == AgentTurnOutcome.SAFE_ABORT_NO_CANDIDATE
+                else (verified.candidate_id if verified is not None else None)
+            )
+        )
         chunk_id = (
             verified.source_chunk_id
             if verified is not None and verified.source_chunk_id is not None
@@ -352,10 +398,10 @@ class EvidenceCollector:
             selected_arc_id=final_state.selected_arc_id,
             selected_topic_id=final_state.selected_topic_id,
             node_trace=tuple(final_state.node_trace),
-            turn_outcome=outcome.value,
+            turn_outcome=effective_outcome.value,
             retries_used=final_state.rewrite_budget.retries_used,
             max_retries=final_state.rewrite_budget.max_retries,
-            used_fallback=(outcome == AgentTurnOutcome.FALLBACK_PREAPPROVED),
+            used_fallback=effective_used_fallback,
             should_terminate=turn_result.should_terminate,
             termination_reason=turn_result.termination_reason,
             non_retryable_failure=turn_result.non_retryable_failure,
@@ -368,8 +414,16 @@ class EvidenceCollector:
             proposed_topic_ids=proposed_topics,
             verified_topic_ids=verified_topics,
             covered_claim_ids=tuple(turn_result.covered_claim_ids),
-            candidate_id=verified.candidate_id if verified is not None else None,
+            candidate_id=effective_candidate_id,
             chunk_id=chunk_id,
+            graph_execution_latency_ms=turn_result.graph_execution_latency_ms,
+            invocation_compute_latency_ms=turn_result.invocation_compute_latency_ms,
+            retry_rewrite_replan_overhead_ms=turn_result.retry_rewrite_replan_overhead_ms,
+            transient_retries_used=transient_retries_used,
+            replans_used=replans_used,
+            logical_calls_used=logical_calls_used,
+            degradation_type=degradation_type,
+            verification_provenance=verification_provenance,
         )
         self._graph_traces.append(trace)
 
@@ -377,7 +431,7 @@ class EvidenceCollector:
         last_idx = len(telemetry_list) - 1
         for idx, telemetry in enumerate(telemetry_list):
             is_winning_call = (
-                outcome == AgentTurnOutcome.VERIFIED_READY
+                effective_outcome == AgentTurnOutcome.VERIFIED_READY
                 and idx == last_idx
                 and telemetry.raw_response_valid
             )
@@ -604,6 +658,54 @@ class EvidenceCollector:
         Returns:
             RunEvidence: Đối tượng bằng chứng sẵn sàng đưa vào bộ đánh giá.
         """
+        partial_tokens = self.partial_measured_tokens
+        if partial_tokens is None and self.wall_clock_elapsed_ms is not None and self._provider_calls:
+            measured_calls = [
+                call
+                for call in self._provider_calls
+                if (
+                    call.token_usage_source != TokenUsageSource.UNAVAILABLE.value
+                    and call.input_tokens is not None
+                    and call.output_tokens is not None
+                )
+            ]
+            unavailable_count = len(self._provider_calls) - len(measured_calls)
+            if unavailable_count > 0:
+                measured_count = len(measured_calls)
+                thinking_missing_count = sum(
+                    1 for call in self._provider_calls if call.thinking_tokens is None
+                )
+                measured_thinking = [
+                    call.thinking_tokens
+                    for call in measured_calls
+                    if call.thinking_tokens is not None
+                ]
+                partial_thinking = (
+                    sum(measured_thinking)
+                    if (
+                        measured_count > 0
+                        and thinking_missing_count < len(self._provider_calls)
+                        and measured_thinking
+                    )
+                    else None
+                )
+                partial_tokens = PartialMeasuredTokens(
+                    measured_calls_count=measured_count,
+                    unavailable_calls_count=unavailable_count,
+                    partial_input_tokens=(
+                        sum(call.input_tokens for call in measured_calls if call.input_tokens is not None)
+                        if measured_count > 0
+                        else None
+                    ),
+                    partial_output_tokens=(
+                        sum(call.output_tokens for call in measured_calls if call.output_tokens is not None)
+                        if measured_count > 0
+                        else None
+                    ),
+                    partial_thinking_tokens=partial_thinking,
+                    thinking_tokens_missing_count=thinking_missing_count,
+                )
+
         return RunEvidence(
             manifest=dict(manifest),
             story_plan=self._story_plan,
@@ -617,4 +719,7 @@ class EvidenceCollector:
             total_measured_processing_ms=self.total_measured_processing_ms,
             simulated_elapsed_sec=self.simulated_elapsed_sec,
             target_duration_sec=self._target_duration_sec,
+            wall_clock_elapsed_ms=self.wall_clock_elapsed_ms,
+            retry_rewrite_replan_overhead_ms=self.retry_rewrite_replan_overhead_ms,
+            partial_measured_tokens=partial_tokens,
         )

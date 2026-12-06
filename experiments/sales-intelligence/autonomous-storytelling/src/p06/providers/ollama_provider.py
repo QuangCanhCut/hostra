@@ -37,7 +37,12 @@ from p06.providers.base import (
     GenerationRequest,
     GenerationResult,
     LLMProvider,
+    ProviderAttemptFencedError,
+    ProviderAuthError,
+    ProviderCapabilities,
     ProviderConfigError,
+    ProviderExecutionConfig,
+    ProviderExecutionControl,
     ProviderRateLimitError,
     ProviderTelemetry,
     ProviderTier,
@@ -45,7 +50,9 @@ from p06.providers.base import (
     ProviderTransportError,
     StrictPositiveFloat,
     TokenUsageSource,
+    TransportDispatchState,
 )
+from p06.schemas.resilience import CallRole
 from p06.schemas.story import (
     NonBlankStr,
     OptionalNonBlankStr,
@@ -186,6 +193,13 @@ class OllamaLocalProvider(LLMProvider):
         raw_response_valid: bool,
         sampling_params: dict[str, Any],
         prompt_version: str,
+        call_seq_id: Optional[int] = None,
+        pacing_sleep_ms: Optional[float] = None,
+        provider_call_excluding_pacing_ms: Optional[float] = None,
+        is_injected_fault: Optional[bool] = None,
+        is_actual_http_request: Optional[bool] = None,
+        late_result_discarded: Optional[bool] = None,
+        call_role: CallRole = CallRole.UNKNOWN,
     ) -> ProviderTelemetry:
         """Tạo `ProviderTelemetry` trung thực cho lượt gọi Ollama."""
         return ProviderTelemetry(
@@ -203,21 +217,198 @@ class OllamaLocalProvider(LLMProvider):
             context_window=self._config.context_window,
             sampling_params=sampling_params,
             prompt_version=prompt_version,
+            call_seq_id=call_seq_id,
+            pacing_sleep_ms=pacing_sleep_ms,
+            provider_call_excluding_pacing_ms=provider_call_excluding_pacing_ms,
+            is_injected_fault=is_injected_fault,
+            is_actual_http_request=is_actual_http_request,
+            late_result_discarded=late_result_discarded,
+            call_role=call_role,
         )
 
-    def _post_chat(self, payload: dict[str, Any]) -> httpx.Response:
-        """Gửi yêu cầu HTTP POST tới `/api/chat` qua client được inject hoặc client tạm thời."""
+    def provider_capabilities(self) -> ProviderCapabilities:
+        """Khai báo năng lực E04 cho `OllamaLocalProvider` (HTTP cục bộ, hỗ trợ fencing và timeout)."""
+        return ProviderCapabilities(
+            uses_http=True,
+            supports_e04_execution=True,
+            supports_per_call_timeout=True,
+            supports_transport_fencing=True,
+            supports_dispatch_observation=True,
+            supports_pacing_telemetry=True,
+            max_http_retries_enforced_zero=True,
+        )
+
+    def estimate_projected_pacing_sec(self) -> float:
+        """Ollama cục bộ không áp đặt pacing giữa các lượt gọi nên luôn trả về `0.0`."""
+        return 0.0
+
+    def _post_chat_with_timeout(
+        self,
+        payload: dict[str, Any],
+        timeout_sec: float,
+    ) -> httpx.Response:
+        """Gửi yêu cầu HTTP POST tới `/api/chat` với `timeout_sec` chỉ định riêng."""
         endpoint = f"{self._base_url}/api/chat"
         if self._http_client is not None:
             # Không đóng client được caller inject để cho phép tái sử dụng pool kết nối / MockTransport.
             return self._http_client.post(
                 endpoint,
                 json=payload,
-                timeout=self._config.timeout_sec,
+                timeout=timeout_sec,
             )
 
-        with httpx.Client(timeout=self._config.timeout_sec) as client:
+        with httpx.Client(timeout=timeout_sec) as client:
             return client.post(endpoint, json=payload)
+
+    def _post_chat(self, payload: dict[str, Any]) -> httpx.Response:
+        """Gửi yêu cầu HTTP POST tới `/api/chat` theo timeout mặc định trong config."""
+        return self._post_chat_with_timeout(payload, self._config.timeout_sec)
+
+    def _build_chat_payload(
+        self,
+        request: GenerationRequest,
+        output_schema: type[BaseModel],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Chuẩn bị payload `/api/chat` và bản đồ sampling phục vụ telemetry."""
+        options, telemetry_sampling = self._resolve_options_and_telemetry_sampling(request)
+        payload: dict[str, Any] = {
+            "model": self._config.model_id,
+            "messages": [
+                {"role": "system", "content": request.system_prompt},
+                {"role": "user", "content": request.user_prompt},
+            ],
+            "stream": False,
+            "format": output_schema.model_json_schema(),
+            "options": options,
+        }
+        if self._config.think is not None:
+            payload["think"] = self._config.think
+        return payload, telemetry_sampling
+
+    def _parse_chat_http_response(
+        self,
+        response: httpx.Response,
+        *,
+        latency_ms: float,
+        telemetry_sampling: dict[str, Any],
+        prompt_version: str,
+        extra_telemetry_kwargs: dict[str, Any],
+        dispatch_state: Optional[TransportDispatchState] = None,
+        attempt_id: Optional[str] = None,
+    ) -> tuple[str, Optional[int], Optional[int], TokenUsageSource, str]:
+        """Kiểm tra mã HTTP, giải mã JSON Ollama và trích xuất `(raw_content, tokens, finish_reason)`."""
+        if response.status_code != _HTTP_OK:
+            snippet = response.text[:_MAX_ERROR_BODY_CHARS].strip()
+            err_telemetry = self._build_telemetry(
+                latency_ms=latency_ms,
+                input_tokens=None,
+                output_tokens=None,
+                token_usage_source=TokenUsageSource.UNAVAILABLE,
+                finish_reason=f"http_{response.status_code}",
+                raw_response_valid=False,
+                sampling_params=telemetry_sampling,
+                prompt_version=prompt_version,
+                **extra_telemetry_kwargs,
+            )
+            if response.status_code in (401, 403):
+                raise ProviderAuthError(
+                    f"Ollama từ chối xác thực (HTTP {response.status_code}) cho model '{self._config.model_id}': {snippet}",
+                    telemetry=err_telemetry,
+                    dispatch_state=dispatch_state,
+                    attempt_id=attempt_id,
+                    status_code=response.status_code,
+                )
+            if response.status_code == 404:
+                raise ProviderConfigError(
+                    f"Model Ollama '{self._config.model_id}' không tồn tại hoặc không khả dụng (HTTP 404): {snippet}",
+                    telemetry=err_telemetry,
+                    dispatch_state=dispatch_state,
+                    attempt_id=attempt_id,
+                    status_code=response.status_code,
+                )
+            if response.status_code == 429:
+                raise ProviderRateLimitError(
+                    f"Ollama trả về HTTP 429 cho model '{self._config.model_id}': {snippet}",
+                    telemetry=err_telemetry,
+                    dispatch_state=dispatch_state,
+                    attempt_id=attempt_id,
+                    status_code=response.status_code,
+                )
+            raise ProviderTransportError(
+                f"Ollama trả về HTTP {response.status_code} cho model '{self._config.model_id}': {snippet}",
+                telemetry=err_telemetry,
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+                status_code=response.status_code,
+            )
+
+        try:
+            body = response.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise ProviderTransportError(
+                f"Thân phản hồi HTTP từ Ollama không phải JSON hợp lệ: {exc}",
+                telemetry=self._build_telemetry(
+                    latency_ms=latency_ms,
+                    input_tokens=None,
+                    output_tokens=None,
+                    token_usage_source=TokenUsageSource.UNAVAILABLE,
+                    finish_reason="invalid_http_json",
+                    raw_response_valid=False,
+                    sampling_params=telemetry_sampling,
+                    prompt_version=prompt_version,
+                    **extra_telemetry_kwargs,
+                ),
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+            ) from exc
+
+        if not isinstance(body, dict):
+            raise ProviderTransportError(
+                "Thân phản hồi JSON từ Ollama bắt buộc phải là đối tượng (dict).",
+                telemetry=self._build_telemetry(
+                    latency_ms=latency_ms,
+                    input_tokens=None,
+                    output_tokens=None,
+                    token_usage_source=TokenUsageSource.UNAVAILABLE,
+                    finish_reason="invalid_http_body",
+                    raw_response_valid=False,
+                    sampling_params=telemetry_sampling,
+                    prompt_version=prompt_version,
+                    **extra_telemetry_kwargs,
+                ),
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+            )
+
+        message = body.get("message")
+        raw_content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(raw_content, str):
+            raise ProviderTransportError(
+                "Phản hồi Ollama thiếu trường 'message.content' dạng chuỗi.",
+                telemetry=self._build_telemetry(
+                    latency_ms=latency_ms,
+                    input_tokens=None,
+                    output_tokens=None,
+                    token_usage_source=TokenUsageSource.UNAVAILABLE,
+                    finish_reason="missing_message_content",
+                    raw_response_valid=False,
+                    sampling_params=telemetry_sampling,
+                    prompt_version=prompt_version,
+                    **extra_telemetry_kwargs,
+                ),
+                dispatch_state=dispatch_state,
+                attempt_id=attempt_id,
+            )
+
+        input_tokens, output_tokens, token_source = self._extract_token_usage(body)
+        raw_done_reason = body.get("done_reason")
+        if isinstance(raw_done_reason, str) and raw_done_reason.strip():
+            finish_reason = raw_done_reason.strip()
+        elif body.get("done") is True:
+            finish_reason = "stop"
+        else:
+            finish_reason = "unknown"
+        return raw_content, input_tokens, output_tokens, token_source, finish_reason
 
     @staticmethod
     def _extract_token_usage(
@@ -407,6 +598,163 @@ class OllamaLocalProvider(LLMProvider):
             )
 
         parsed = self._parse_and_validate_json(raw_content, output_schema, _telemetry_for)
+        return GenerationResult[OutputT](
+            parsed_output=parsed,
+            raw_text=raw_content,
+            telemetry=_telemetry_for(True),
+        )
+
+    def generate_structured_e04(
+        self,
+        request: GenerationRequest,
+        output_schema: type[OutputT],
+        *,
+        execution_config: ProviderExecutionConfig,
+        execution_control: ProviderExecutionControl,
+    ) -> GenerationResult[OutputT]:
+        """Thực thi Ollama theo hợp đồng E04 với fencing trước dispatch, timeout riêng và telemetry đầy đủ."""
+        if not (isinstance(output_schema, type) and issubclass(output_schema, BaseModel)):
+            raise ProviderConfigError(
+                "output_schema bắt buộc phải là một lớp con của Pydantic BaseModel.",
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            )
+
+        payload, telemetry_sampling = self._build_chat_payload(request, output_schema)
+
+        # Chốt ranh giới dispatch trước khi gửi HTTP POST; nếu đã bị fence thì dừng tuyệt đối.
+        if not execution_control.fence.try_commit_dispatch():
+            fenced_telemetry = self._build_telemetry(
+                latency_ms=0.0,
+                input_tokens=None,
+                output_tokens=None,
+                token_usage_source=TokenUsageSource.UNAVAILABLE,
+                finish_reason="fenced_before_dispatch",
+                raw_response_valid=False,
+                sampling_params=telemetry_sampling,
+                prompt_version=request.prompt_version,
+                call_seq_id=execution_config.call_seq_id,
+                pacing_sleep_ms=0.0,
+                provider_call_excluding_pacing_ms=0.0,
+                is_injected_fault=False,
+                is_actual_http_request=False,
+                late_result_discarded=True,
+                call_role=execution_config.call_role,
+            )
+            raise ProviderAttemptFencedError(
+                f"Lời gọi Ollama attempt '{execution_config.attempt_id}' đã bị fence trước khi gửi HTTP.",
+                telemetry=fenced_telemetry,
+                dispatch_state=TransportDispatchState.NOT_DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            )
+
+        if execution_control.on_dispatch_committed is not None:
+            execution_control.on_dispatch_committed()
+
+        timeout_sec = float(execution_config.timeout_sec)
+        start_ts = float(execution_control.monotonic_clock())
+        try:
+            response = self._post_chat_with_timeout(payload, timeout_sec)
+        except httpx.TimeoutException as exc:
+            latency_ms = max(0.0, (float(execution_control.monotonic_clock()) - start_ts) * 1000.0)
+            raise ProviderTimeoutError(
+                f"Hết thời gian chờ Ollama ({timeout_sec}s) cho model '{self._config.model_id}': {exc}",
+                telemetry=self._build_telemetry(
+                    latency_ms=latency_ms,
+                    input_tokens=None,
+                    output_tokens=None,
+                    token_usage_source=TokenUsageSource.UNAVAILABLE,
+                    finish_reason="timeout",
+                    raw_response_valid=False,
+                    sampling_params=telemetry_sampling,
+                    prompt_version=request.prompt_version,
+                    call_seq_id=execution_config.call_seq_id,
+                    pacing_sleep_ms=0.0,
+                    provider_call_excluding_pacing_ms=latency_ms,
+                    is_injected_fault=False,
+                    is_actual_http_request=True,
+                    late_result_discarded=execution_control.fence.is_fenced,
+                    call_role=execution_config.call_role,
+                ),
+                dispatch_state=TransportDispatchState.DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            ) from exc
+        except httpx.HTTPError as exc:
+            latency_ms = max(0.0, (float(execution_control.monotonic_clock()) - start_ts) * 1000.0)
+            raise ProviderTransportError(
+                f"Lỗi kết nối HTTP tới Ollama tại '{self._base_url}': {exc}",
+                telemetry=self._build_telemetry(
+                    latency_ms=latency_ms,
+                    input_tokens=None,
+                    output_tokens=None,
+                    token_usage_source=TokenUsageSource.UNAVAILABLE,
+                    finish_reason="transport_error",
+                    raw_response_valid=False,
+                    sampling_params=telemetry_sampling,
+                    prompt_version=request.prompt_version,
+                    call_seq_id=execution_config.call_seq_id,
+                    pacing_sleep_ms=0.0,
+                    provider_call_excluding_pacing_ms=latency_ms,
+                    is_injected_fault=False,
+                    is_actual_http_request=True,
+                    late_result_discarded=execution_control.fence.is_fenced,
+                    call_role=execution_config.call_role,
+                ),
+                dispatch_state=TransportDispatchState.DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            ) from exc
+
+        latency_ms = max(0.0, (float(execution_control.monotonic_clock()) - start_ts) * 1000.0)
+        extra_kwargs: dict[str, Any] = {
+            "call_seq_id": execution_config.call_seq_id,
+            "pacing_sleep_ms": 0.0,
+            "provider_call_excluding_pacing_ms": latency_ms,
+            "is_injected_fault": False,
+            "is_actual_http_request": True,
+            "late_result_discarded": execution_control.fence.is_fenced,
+            "call_role": execution_config.call_role,
+        }
+        raw_content, input_tokens, output_tokens, token_source, finish_reason = (
+            self._parse_chat_http_response(
+                response,
+                latency_ms=latency_ms,
+                telemetry_sampling=telemetry_sampling,
+                prompt_version=request.prompt_version,
+                extra_telemetry_kwargs=extra_kwargs,
+                dispatch_state=TransportDispatchState.DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            )
+        )
+
+        def _telemetry_for(valid: bool) -> ProviderTelemetry:
+            return self._build_telemetry(
+                latency_ms=latency_ms,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                token_usage_source=token_source,
+                finish_reason=finish_reason,
+                raw_response_valid=valid,
+                sampling_params=telemetry_sampling,
+                prompt_version=request.prompt_version,
+                call_seq_id=execution_config.call_seq_id,
+                pacing_sleep_ms=0.0,
+                provider_call_excluding_pacing_ms=latency_ms,
+                is_injected_fault=False,
+                is_actual_http_request=True,
+                late_result_discarded=execution_control.fence.is_fenced,
+                call_role=execution_config.call_role,
+            )
+
+        try:
+            parsed = self._parse_and_validate_json(raw_content, output_schema, _telemetry_for)
+        except ProviderError as exc:
+            raise type(exc)(
+                str(exc),
+                telemetry=exc.telemetry,
+                dispatch_state=TransportDispatchState.DISPATCHED_CONFIRMED,
+                attempt_id=execution_config.attempt_id,
+            ) from exc
+
         return GenerationResult[OutputT](
             parsed_output=parsed,
             raw_text=raw_content,
