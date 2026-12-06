@@ -8,7 +8,9 @@
     "build": "remotion bundle",
     "typecheck": "tsc --noEmit",
     "measure-audio": "node scripts/measure-audio.mjs",
-    "render": "remotion render HostraDemo out/HOSTRA_AI_Demo_PInnovation2027.mp4 --codec=h264 --crf=18"
+    "record-clips": "node scripts/record-web-clips.mjs",
+    "render": "remotion render HostraDemo out/HOSTRA_AI_Demo_PInnovation2027.mp4 --codec=h264 --crf=18",
+    "render:v02": "remotion render HostraDemo out/HOSTRA_AI_Demo_PInnovation2027_v02.mp4 --codec=h264 --crf=18"
   },
   "dependencies": {
     "@remotion/cli": "^4.0.548",

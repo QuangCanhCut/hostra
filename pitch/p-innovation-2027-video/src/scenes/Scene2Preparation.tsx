@@ -3,413 +3,331 @@ import {
   AbsoluteFill,
   Easing,
   interpolate,
-  Sequence,
   useCurrentFrame,
+  useVideoConfig,
 } from 'remotion';
 import { FONT_BODY, FONT_DISPLAY } from '../config/fonts';
+import { RECORDINGS_META } from '../config/recordingsMeta';
 import { THEME } from '../config/theme';
 import { BrowserShowcase } from '../components/BrowserShowcase';
 import { CheckCircleIcon, ShieldCheckIcon } from '../components/Icons';
 
-const PartPresenters: React.FC = () => {
+export const Scene2Preparation: React.FC = () => {
   const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
 
-  const copyOpacity = interpolate(frame, [0, 16, 204, 224], [0, 1, 1, 0], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-  const copyX = interpolate(frame, [0, 20], [-26, 0], {
+  const switchedFrame = Math.round(RECORDINGS_META.s2.switchedToProductsSec * fps);
+  const ocopStepFrame = Math.round(RECORDINGS_META.s2.enteredOcopStepSec * fps);
+
+  const inPresentersPhase = frame < switchedFrame;
+  const inOcopPhase = frame >= switchedFrame;
+
+  const copyX = interpolate(frame, [0, 20], [-24, 0], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
     easing: Easing.bezier(0.16, 1, 0.3, 1),
   });
 
-  const badge1Opacity = interpolate(frame, [26, 42], [0.35, 1], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-  const badge2Opacity = interpolate(frame, [105, 122], [0.35, 1], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
+  const phase1Opacity = interpolate(
+    frame,
+    [0, 14, switchedFrame - 12, switchedFrame + 6],
+    [0, 1, 1, 0],
+    { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
+  );
+
+  const phase2Opacity = interpolate(
+    frame,
+    [switchedFrame - 6, switchedFrame + 14],
+    [0, 1],
+    { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
+  );
+
+  const currentUrl =
+    frame < switchedFrame
+      ? 'studio.hostra.ai/presenters'
+      : 'studio.hostra.ai/products/new';
 
   return (
     <AbsoluteFill
       style={{
-        padding: '64px 80px',
+        padding: '60px 76px',
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 48,
+        gap: 44,
       }}
     >
       {/* Left Narrative Column */}
       <div
         style={{
-          width: '37%',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 22,
-          opacity: copyOpacity,
+          position: 'relative',
+          width: '36%',
+          height: 540,
           transform: `translateX(${copyX}px)`,
         }}
       >
+        {/* Phase A: AI Presenter Rights */}
         <div
           style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 8,
-            alignSelf: 'flex-start',
-            padding: '7px 16px',
-            borderRadius: 999,
-            backgroundColor: THEME.goldSoft,
-            border: `1px solid ${THEME.borderStrong}`,
-            fontFamily: FONT_BODY,
-            fontSize: 14,
-            fontWeight: 700,
-            letterSpacing: '0.1em',
-            color: THEME.gold,
-          }}
-        >
-          01 · CHUẨN BỊ NGƯỜI DẪN &amp; QUYỀN
-        </div>
-
-        <h2
-          style={{
-            fontFamily: FONT_DISPLAY,
-            fontSize: 48,
-            lineHeight: 1.16,
-            fontWeight: 700,
-            color: THEME.textPrimary,
-            margin: 0,
-          }}
-        >
-          Tư liệu người thật,{' '}
-          <span style={{ color: THEME.gold }}>cấp phép minh bạch</span>
-        </h2>
-
-        <p
-          style={{
-            fontFamily: FONT_BODY,
-            fontSize: 22,
-            lineHeight: 1.52,
-            color: THEME.textSecondary,
-            margin: 0,
-          }}
-        >
-          Không dùng avatar 3D ảo. Quyền hình ảnh &amp; giọng nói do chủ thể xác
-          nhận độc lập trước khi đưa vào phiên live.
-        </p>
-
-        {/* Two status callout cards synced with spotlights */}
-        <div
-          style={{
+            position: 'absolute',
+            inset: 0,
             display: 'flex',
             flexDirection: 'column',
-            gap: 14,
-            marginTop: 8,
+            justifyContent: 'center',
+            gap: 20,
+            opacity: phase1Opacity,
           }}
         >
           <div
             style={{
-              backgroundColor: THEME.surface,
-              border: `1.5px solid ${
-                frame >= 26 && frame < 110
-                  ? THEME.verifiedGreen
-                  : THEME.border
-              }`,
-              borderRadius: 16,
-              padding: '16px 20px',
-              opacity: badge1Opacity,
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: 14,
-            }}
-          >
-            <CheckCircleIcon size={22} color={THEME.verifiedGreen} />
-            <div>
-              <div
-                style={{
-                  fontFamily: FONT_BODY,
-                  fontSize: 18,
-                  fontWeight: 700,
-                  color: THEME.verifiedGreen,
-                }}
-              >
-                Đã duyệt · Quyền hợp lệ
-              </div>
-              <div
-                style={{
-                  fontFamily: FONT_BODY,
-                  fontSize: 16,
-                  color: THEME.textSecondary,
-                  marginTop: 4,
-                }}
-              >
-                Gói clip của người dẫn Linh đã qua QC và sẵn sàng lên sóng.
-              </div>
-            </div>
-          </div>
-
-          <div
-            style={{
-              backgroundColor: THEME.surface,
-              border: `1.5px solid ${
-                frame >= 105 ? THEME.warningAmber : THEME.border
-              }`,
-              borderRadius: 16,
-              padding: '16px 20px',
-              opacity: badge2Opacity,
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: 14,
-            }}
-          >
-            <ShieldCheckIcon size={22} color={THEME.warningAmber} />
-            <div>
-              <div
-                style={{
-                  fontFamily: FONT_BODY,
-                  fontSize: 18,
-                  fontWeight: 700,
-                  color: THEME.warningAmber,
-                }}
-              >
-                Chờ chủ thể xác nhận · Cổng quyền
-              </div>
-              <div
-                style={{
-                  fontFamily: FONT_BODY,
-                  fontSize: 16,
-                  color: THEME.textSecondary,
-                  marginTop: 4,
-                }}
-              >
-                Chủ thể có quyền từ chối hoặc thu hồi bất cứ lúc nào.
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Right Browser Showcase */}
-      <div
-        style={{
-          width: '63%',
-          opacity: interpolate(frame, [202, 224], [1, 0], {
-            extrapolateLeft: 'clamp',
-            extrapolateRight: 'clamp',
-          }),
-        }}
-      >
-        <BrowserShowcase
-          imageSrc="assets/02-presenters.png"
-          urlLabel="studio.hostra.ai/presenters"
-          imageAspectRatio={2756 / 1474}
-          tiltDirection="left"
-          keyframes={[
-            { frame: 0, scale: 1.0, focusX: 0.5, focusY: 0.5 },
-            { frame: 36, scale: 1.28, focusX: 0.22, focusY: 0.72 },
-            { frame: 105, scale: 1.28, focusX: 0.22, focusY: 0.72 },
-            { frame: 140, scale: 1.32, focusX: 0.82, focusY: 0.76 },
-            { frame: 220, scale: 1.26, focusX: 0.78, focusY: 0.72 },
-          ]}
-          spotlights={[
-            {
-              id: 'linh-valid',
-              startFrame: 22,
-              endFrame: 112,
-              leftPct: 7.2,
-              topPct: 77.2,
-              widthPct: 16.2,
-              heightPct: 5.5,
-              label: 'Đã duyệt · Quyền hợp lệ',
-              color: 'green',
-            },
-            {
-              id: 'an-pending',
-              startFrame: 112,
-              endFrame: 215,
-              leftPct: 69.2,
-              topPct: 77.2,
-              widthPct: 28.5,
-              heightPct: 18.2,
-              label: 'Chủ thể xác nhận độc lập',
-              color: 'amber',
-            },
-          ]}
-        />
-      </div>
-    </AbsoluteFill>
-  );
-};
-
-const PartProductOcop: React.FC = () => {
-  const frame = useCurrentFrame();
-
-  const opacity = interpolate(frame, [0, 18], [0, 1], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-  const copyX = interpolate(frame, [0, 22], [-24, 0], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-    easing: Easing.bezier(0.16, 1, 0.3, 1),
-  });
-
-  return (
-    <AbsoluteFill
-      style={{
-        padding: '64px 80px',
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 48,
-        opacity,
-      }}
-    >
-      {/* Left Narrative Column */}
-      <div
-        style={{
-          width: '37%',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 22,
-          transform: `translateX(${copyX}px)`,
-        }}
-      >
-        <div
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 8,
-            alignSelf: 'flex-start',
-            padding: '7px 16px',
-            borderRadius: 999,
-            backgroundColor: THEME.goldSoft,
-            border: `1px solid ${THEME.borderStrong}`,
-            fontFamily: FONT_BODY,
-            fontSize: 14,
-            fontWeight: 700,
-            letterSpacing: '0.1em',
-            color: THEME.gold,
-          }}
-        >
-          02 · HỒ SƠ SẢN PHẨM &amp; OCOP
-        </div>
-
-        <h2
-          style={{
-            fontFamily: FONT_DISPLAY,
-            fontSize: 48,
-            lineHeight: 1.16,
-            fontWeight: 700,
-            color: THEME.textPrimary,
-            margin: 0,
-          }}
-        >
-          Chuẩn hóa dữ liệu{' '}
-          <span style={{ color: THEME.gold }}>trước khi lên sóng</span>
-        </h2>
-
-        <p
-          style={{
-            fontFamily: FONT_BODY,
-            fontSize: 22,
-            lineHeight: 1.52,
-            color: THEME.textSecondary,
-            margin: 0,
-          }}
-        >
-          Quy trình 4 bước từ thông tin SKU thực phẩm đóng gói đến tài liệu
-          OCOP, chứng từ nguồn gốc và kiểm tra hợp lệ.
-        </p>
-
-        <div
-          style={{
-            backgroundColor: THEME.warningAmberSoft,
-            border: `1.5px solid ${THEME.warningAmber}`,
-            borderRadius: 16,
-            padding: '20px 22px',
-          }}
-        >
-          <div
-            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              alignSelf: 'flex-start',
+              padding: '7px 16px',
+              borderRadius: 999,
+              backgroundColor: THEME.goldSoft,
+              border: `1px solid ${THEME.borderStrong}`,
               fontFamily: FONT_BODY,
               fontSize: 14,
               fontWeight: 700,
-              letterSpacing: '0.08em',
-              color: THEME.warningAmber,
-              marginBottom: 8,
+              letterSpacing: '0.1em',
+              color: THEME.gold,
             }}
           >
-            NGUYÊN TẮC KIỂM CHỨNG OCOP
+            01 · CHUẨN BỊ NGƯỜI DẪN &amp; QUYỀN
           </div>
-          <div
+
+          <h2
+            style={{
+              fontFamily: FONT_DISPLAY,
+              fontSize: 46,
+              lineHeight: 1.15,
+              fontWeight: 700,
+              color: THEME.textPrimary,
+              margin: 0,
+            }}
+          >
+            Tư liệu người thật,{' '}
+            <span style={{ color: THEME.gold }}>cấp phép minh bạch</span>
+          </h2>
+
+          <p
             style={{
               fontFamily: FONT_BODY,
-              fontSize: 19,
-              fontWeight: 600,
-              lineHeight: 1.45,
-              color: THEME.textPrimary,
+              fontSize: 21,
+              lineHeight: 1.5,
+              color: THEME.textSecondary,
+              margin: 0,
             }}
           >
-            “Tải tài liệu không tự tạo trạng thái OCOP đã xác minh.”
+            Lọc nhanh người dẫn đã duyệt QC, tách biệt rạch ròi với hồ sơ đang
+            chờ chủ thể xác nhận qua Cổng quyền độc lập.
+          </p>
+
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              marginTop: 6,
+            }}
+          >
+            <div
+              style={{
+                backgroundColor: THEME.surfaceElevated,
+                border: `1.5px solid ${
+                  inPresentersPhase && frame >= 30 && frame < 110
+                    ? THEME.verifiedGreen
+                    : THEME.border
+                }`,
+                borderRadius: 15,
+                padding: '15px 18px',
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 12,
+              }}
+            >
+              <CheckCircleIcon size={21} color={THEME.verifiedGreen} />
+              <div>
+                <div
+                  style={{
+                    fontFamily: FONT_BODY,
+                    fontSize: 17,
+                    fontWeight: 700,
+                    color: THEME.verifiedGreen,
+                  }}
+                >
+                  Đã duyệt · Quyền hợp lệ
+                </div>
+                <div
+                  style={{
+                    fontFamily: FONT_BODY,
+                    fontSize: 15,
+                    color: THEME.textSecondary,
+                    marginTop: 3,
+                  }}
+                >
+                  Người dẫn đạt QC &amp; có quyền sử dụng hợp lệ mới được phát.
+                </div>
+              </div>
+            </div>
+
+            <div
+              style={{
+                backgroundColor: THEME.surface,
+                border: `1.5px solid ${
+                  inPresentersPhase && frame >= 110
+                    ? THEME.warningAmber
+                    : THEME.border
+                }`,
+                borderRadius: 15,
+                padding: '15px 18px',
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 12,
+              }}
+            >
+              <ShieldCheckIcon size={21} color={THEME.warningAmber} />
+              <div>
+                <div
+                  style={{
+                    fontFamily: FONT_BODY,
+                    fontSize: 17,
+                    fontWeight: 700,
+                    color: THEME.warningAmber,
+                  }}
+                >
+                  Chờ chủ thể xác nhận · Cổng quyền
+                </div>
+                <div
+                  style={{
+                    fontFamily: FONT_BODY,
+                    fontSize: 15,
+                    color: THEME.textSecondary,
+                    marginTop: 3,
+                  }}
+                >
+                  Chủ thể tự đồng ý hoặc thu hồi quyền bất cứ lúc nào.
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Phase B: Products & OCOP Wizard */}
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'center',
+            gap: 20,
+            opacity: phase2Opacity,
+          }}
+        >
+          <div
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              alignSelf: 'flex-start',
+              padding: '7px 16px',
+              borderRadius: 999,
+              backgroundColor: THEME.goldSoft,
+              border: `1px solid ${THEME.borderStrong}`,
+              fontFamily: FONT_BODY,
+              fontSize: 14,
+              fontWeight: 700,
+              letterSpacing: '0.1em',
+              color: THEME.gold,
+            }}
+          >
+            02 · HỒ SƠ SẢN PHẨM &amp; OCOP
+          </div>
+
+          <h2
+            style={{
+              fontFamily: FONT_DISPLAY,
+              fontSize: 46,
+              lineHeight: 1.15,
+              fontWeight: 700,
+              color: THEME.textPrimary,
+              margin: 0,
+            }}
+          >
+            Nhập &amp; kiểm chứng{' '}
+            <span style={{ color: THEME.gold }}>từng bước rõ ràng</span>
+          </h2>
+
+          <p
+            style={{
+              fontFamily: FONT_BODY,
+              fontSize: 21,
+              lineHeight: 1.5,
+              color: THEME.textSecondary,
+              margin: 0,
+            }}
+          >
+            Điền thông tin SKU thực phẩm đóng gói, mã quyết định OCOP và tài
+            liệu chứng minh qua quy trình 4 bước.
+          </p>
+
+          <div
+            style={{
+              backgroundColor:
+                inOcopPhase && frame >= ocopStepFrame
+                  ? THEME.warningAmberSoft
+                  : THEME.surface,
+              border: `1.5px solid ${
+                inOcopPhase && frame >= ocopStepFrame
+                  ? THEME.warningAmber
+                  : THEME.borderStrong
+              }`,
+              borderRadius: 16,
+              padding: '18px 20px',
+            }}
+          >
+            <div
+              style={{
+                fontFamily: FONT_BODY,
+                fontSize: 13,
+                fontWeight: 700,
+                letterSpacing: '0.08em',
+                color: THEME.warningAmber,
+                marginBottom: 6,
+              }}
+            >
+              NGUYÊN TẮC KIỂM CHỨNG OCOP
+            </div>
+            <div
+              style={{
+                fontFamily: FONT_BODY,
+                fontSize: 19,
+                fontWeight: 600,
+                lineHeight: 1.42,
+                color: THEME.textPrimary,
+              }}
+            >
+              “Tải tài liệu không tự tạo trạng thái OCOP đã xác minh.”
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Right Browser Showcase */}
-      <div style={{ width: '63%' }}>
+      {/* Right Interactive Browser Recording */}
+      <div style={{ width: '64%' }}>
         <BrowserShowcase
-          imageSrc="assets/03-product-ocop.png"
-          urlLabel="studio.hostra.ai/products/new"
-          imageAspectRatio={2786 / 1480}
+          videoSrc={RECORDINGS_META.s2.file}
+          urlLabel={currentUrl}
+          imageAspectRatio={1440 / 780}
           tiltDirection="left"
           keyframes={[
-            { frame: 0, scale: 1.0, focusX: 0.5, focusY: 0.42 },
-            { frame: 75, scale: 1.18, focusX: 0.22, focusY: 0.24 },
-            { frame: 155, scale: 1.06, focusX: 0.5, focusY: 0.54 },
-            { frame: 228, scale: 1.04, focusX: 0.5, focusY: 0.5 },
-          ]}
-          spotlights={[
-            {
-              id: 'ocop-rule',
-              startFrame: 12,
-              endFrame: 125,
-              leftPct: 5.8,
-              topPct: 13.5,
-              widthPct: 58,
-              heightPct: 18,
-              label: '4 bước kiểm chứng · Không tự gắn nhãn OCOP',
-              labelPosition: 'bottom',
-              color: 'amber',
-            },
-            {
-              id: 'sku-fields',
-              startFrame: 105,
-              endFrame: 224,
-              leftPct: 5.8,
-              topPct: 35.5,
-              widthPct: 92,
-              heightPct: 41.5,
-              label: 'Hồ sơ SKU ML-006 · Hạt mắc ca sấy nứt vỏ',
-              color: 'gold',
-            },
+            { frame: 0, scale: 1.0, focusX: 0.5, focusY: 0.5 },
+            { frame: 180, scale: 1.03, focusX: 0.54, focusY: 0.45 },
+            { frame: 330, scale: 1.02, focusX: 0.52, focusY: 0.52 },
+            { frame: 438, scale: 1.0, focusX: 0.5, focusY: 0.5 },
           ]}
         />
       </div>
-    </AbsoluteFill>
-  );
-};
-
-export const Scene2Preparation: React.FC = () => {
-  return (
-    <AbsoluteFill>
-      <Sequence from={0} durationInFrames={225}>
-        <PartPresenters />
-      </Sequence>
-      <Sequence from={210} durationInFrames={228}>
-        <PartProductOcop />
-      </Sequence>
     </AbsoluteFill>
   );
 };

@@ -1,4 +1,5 @@
 import React from 'react';
+import { Video } from '@remotion/media';
 import {
   Easing,
   Img,
@@ -32,7 +33,8 @@ export type SpotlightItem = {
 };
 
 type BrowserShowcaseProps = {
-  readonly imageSrc: string;
+  readonly imageSrc?: string;
+  readonly videoSrc?: string;
   readonly urlLabel: string;
   readonly imageAspectRatio?: number;
   readonly keyframes: readonly CameraKeyframe[];
@@ -40,6 +42,7 @@ type BrowserShowcaseProps = {
   readonly tiltDirection?: 'left' | 'right' | 'center';
   readonly enterFrames?: number;
   readonly maxWidth?: number | string;
+  readonly children?: React.ReactNode;
 };
 
 const COLOR_MAP: Record<
@@ -77,13 +80,15 @@ const clamp = (val: number, min: number, max: number) =>
 
 export const BrowserShowcase: React.FC<BrowserShowcaseProps> = ({
   imageSrc,
+  videoSrc,
   urlLabel,
-  imageAspectRatio = 2756 / 1474,
+  imageAspectRatio = 1440 / 780,
   keyframes,
   spotlights = [],
   tiltDirection = 'left',
   enterFrames = 24,
   maxWidth = '100%',
+  children,
 }) => {
   const frame = useCurrentFrame();
 
@@ -94,7 +99,7 @@ export const BrowserShowcase: React.FC<BrowserShowcaseProps> = ({
   });
 
   const baseRotateY =
-    tiltDirection === 'left' ? -2.4 : tiltDirection === 'right' ? 2.4 : 0;
+    tiltDirection === 'left' ? -2.0 : tiltDirection === 'right' ? 2.0 : 0;
   const driftRotateY = interpolate(
     frame,
     [0, 300],
@@ -104,7 +109,7 @@ export const BrowserShowcase: React.FC<BrowserShowcaseProps> = ({
       extrapolateRight: 'clamp',
     },
   );
-  const driftRotateX = interpolate(frame, [0, 300], [1.4, 0.4], {
+  const driftRotateX = interpolate(frame, [0, 300], [1.2, 0.35], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
@@ -237,7 +242,7 @@ export const BrowserShowcase: React.FC<BrowserShowcaseProps> = ({
         <div style={{ width: 42 }} />
       </div>
 
-      {/* Viewport with exact screenshot aspect ratio */}
+      {/* Viewport with exact media aspect ratio */}
       <div
         style={{
           position: 'relative',
@@ -256,14 +261,27 @@ export const BrowserShowcase: React.FC<BrowserShowcaseProps> = ({
             transform: `translate(${txPct}%, ${tyPct}%) scale(${scale})`,
           }}
         >
-          <Img
-            src={staticFile(imageSrc)}
-            style={{
-              width: '100%',
-              height: '100%',
-              display: 'block',
-            }}
-          />
+          {videoSrc ? (
+            <Video
+              src={staticFile(videoSrc)}
+              muted
+              style={{
+                width: '100%',
+                height: '100%',
+                display: 'block',
+                objectFit: 'cover',
+              }}
+            />
+          ) : imageSrc ? (
+            <Img
+              src={staticFile(imageSrc)}
+              style={{
+                width: '100%',
+                height: '100%',
+                display: 'block',
+              }}
+            />
+          ) : null}
 
           {/* Pixel-locked spotlight regions */}
           {spotlights.map((spot) => {
@@ -333,6 +351,9 @@ export const BrowserShowcase: React.FC<BrowserShowcaseProps> = ({
             );
           })}
         </div>
+
+        {/* Unscaled foreground overlay slot (e.g., Live AI reply caption bar) */}
+        {children}
       </div>
     </div>
   );

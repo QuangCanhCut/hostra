@@ -4,51 +4,66 @@ import {
   Easing,
   interpolate,
   useCurrentFrame,
+  useVideoConfig,
 } from 'remotion';
 import { FONT_BODY, FONT_DISPLAY } from '../config/fonts';
+import { RECORDINGS_META } from '../config/recordingsMeta';
 import { THEME } from '../config/theme';
 import { BrowserShowcase } from '../components/BrowserShowcase';
 import { LivePulseBadge } from '../components/LivePulseBadge';
 import {
+  CheckCircleIcon,
   MessageSquareIcon,
   MicIcon,
   ShieldCheckIcon,
   VideoCameraIcon,
 } from '../components/Icons';
 
-const PIPELINE_STEPS = [
-  {
-    step: '01',
-    title: 'Tiếp nhận & lọc bình luận',
-    desc: 'Gom nhóm câu hỏi theo chủ đề & xếp lịch trả lời',
-    startFrame: 40,
-    icon: MessageSquareIcon,
-  },
-  {
-    step: '02',
-    title: 'Kiểm chứng tri thức & OCOP',
-    desc: 'Đối chiếu dữ liệu đã duyệt & hồ sơ sản phẩm',
-    startFrame: 170,
-    icon: ShieldCheckIcon,
-  },
-  {
-    step: '03',
-    title: 'Clone giọng nói (TTS)',
-    desc: 'Tổng hợp lời thoại từ giọng được cấp phép',
-    startFrame: 300,
-    icon: MicIcon,
-  },
-  {
-    step: '04',
-    title: 'Đồng bộ khẩu hình',
-    desc: 'Fallback sang cảnh sản phẩm nếu render chậm',
-    startFrame: 420,
-    icon: VideoCameraIcon,
-  },
-] as const;
+const AI_REPLY_TEXT =
+  'Chào Minh Anh! Mứt Mận Mường Lát ML-001 đã xác minh OCOP, túi 500g hút chân không giá 118.000đ, bảo quản nơi khô ráo thoáng mát theo thông tin đã công bố.';
+const AI_REPLY_WORDS = AI_REPLY_TEXT.split(' ');
+
+const BAR_HEIGHTS = [0.45, 0.85, 0.65, 1.0, 0.72, 0.92, 0.55] as const;
 
 export const Scene3LiveRoom: React.FC = () => {
   const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+
+  const commentSentFrame = Math.round(RECORDINGS_META.s3.commentSentSec * fps); // ~252
+  const verifyStartFrame = commentSentFrame + 8; // ~260
+  const replyStartFrame = commentSentFrame + 56; // ~308
+  const lipsyncStartFrame = commentSentFrame + 146; // ~398
+
+  const pipelineSteps = [
+    {
+      step: '01',
+      title: 'Tiếp nhận & lọc bình luận',
+      desc: 'Khách gửi câu hỏi vào hàng đợi phòng live',
+      startFrame: 90,
+      icon: MessageSquareIcon,
+    },
+    {
+      step: '02',
+      title: 'Kiểm chứng tri thức & OCOP',
+      desc: 'Đối chiếu dữ liệu đã duyệt & hồ sơ ML-001',
+      startFrame: verifyStartFrame,
+      icon: ShieldCheckIcon,
+    },
+    {
+      step: '03',
+      title: 'Clone giọng nói (TTS)',
+      desc: 'Tổng hợp lời thoại từ giọng được cấp phép',
+      startFrame: replyStartFrame,
+      icon: MicIcon,
+    },
+    {
+      step: '04',
+      title: 'Đồng bộ khẩu hình',
+      desc: 'Fallback sang cảnh sản phẩm nếu render chậm',
+      startFrame: lipsyncStartFrame,
+      icon: VideoCameraIcon,
+    },
+  ] as const;
 
   const headerOpacity = interpolate(frame, [0, 18], [0, 1], {
     extrapolateLeft: 'clamp',
@@ -60,17 +75,55 @@ export const Scene3LiveRoom: React.FC = () => {
     easing: Easing.bezier(0.16, 1, 0.3, 1),
   });
 
-  const pipelineTrackPct = interpolate(frame, [40, 460], [8, 100], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
+  const pipelineTrackPct = interpolate(
+    frame,
+    [90, lipsyncStartFrame + 55],
+    [8, 100],
+    { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
+  );
+
+  // Phase A: Verification pill inside presenter stage
+  const verifyOverlayOpacity = interpolate(
+    frame,
+    [verifyStartFrame, verifyStartFrame + 12, replyStartFrame - 8, replyStartFrame + 6],
+    [0, 1, 1, 0],
+    { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
+  );
+
+  // Phase B: AI Verified Answer Caption Bar inside presenter stage
+  const replyOverlayOpacity = interpolate(
+    frame,
+    [replyStartFrame, replyStartFrame + 16],
+    [0, 1],
+    { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
+  );
+  const replyOverlayY = interpolate(
+    frame,
+    [replyStartFrame, replyStartFrame + 18],
+    [14, 0],
+    {
+      extrapolateLeft: 'clamp',
+      extrapolateRight: 'clamp',
+      easing: Easing.bezier(0.16, 1, 0.3, 1),
+    },
+  );
+
+  const visibleWordCount = Math.floor(
+    interpolate(
+      frame,
+      [replyStartFrame + 6, replyStartFrame + 175],
+      [2, AI_REPLY_WORDS.length],
+      { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
+    ),
+  );
+  const visibleReplyText = AI_REPLY_WORDS.slice(0, visibleWordCount).join(' ');
 
   return (
     <AbsoluteFill
       style={{
-        padding: '44px 72px 38px 72px',
+        padding: '40px 72px 34px 72px',
         justifyContent: 'space-between',
-        gap: 18,
+        gap: 16,
       }}
     >
       {/* Top Header Strip */}
@@ -83,7 +136,7 @@ export const Scene3LiveRoom: React.FC = () => {
           transform: `translateY(${headerY}px)`,
         }}
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div
             style={{
               fontFamily: FONT_BODY,
@@ -93,7 +146,7 @@ export const Scene3LiveRoom: React.FC = () => {
               color: THEME.gold,
             }}
           >
-            03 · PHÒNG LIVE RIÊNG TƯ &amp; LÕI TƯ VẤN CÓ KIỂM CHỨNG
+            03 · PHÒNG LIVE RIÊNG TƯ &amp; TƯ VẤN TƯƠNG TÁC THẬT
           </div>
           <h2
             style={{
@@ -105,8 +158,8 @@ export const Scene3LiveRoom: React.FC = () => {
               margin: 0,
             }}
           >
-            Tư vấn trực tiếp <span style={{ color: THEME.gold }}>chuẩn xác</span>{' '}
-            từ tri thức đã duyệt
+            Khách bình luận —{' '}
+            <span style={{ color: THEME.gold }}>AI kiểm chứng &amp; trả lời</span>
           </h2>
         </div>
 
@@ -129,7 +182,7 @@ export const Scene3LiveRoom: React.FC = () => {
         </div>
       </div>
 
-      {/* Center Hero Browser Showcase */}
+      {/* Center Interactive Live Room Recording */}
       <div
         style={{
           display: 'flex',
@@ -140,56 +193,169 @@ export const Scene3LiveRoom: React.FC = () => {
         }}
       >
         <BrowserShowcase
-          imageSrc="assets/04-live-room.png"
-          urlLabel="live.hostra.ai/private/muong-lat"
-          imageAspectRatio={2786 / 1474}
+          videoSrc={RECORDINGS_META.s3.file}
+          urlLabel="live.hostra.ai/live/ses-014"
+          imageAspectRatio={1440 / 780}
           tiltDirection="center"
           maxWidth={1120}
           keyframes={[
             { frame: 0, scale: 1.0, focusX: 0.5, focusY: 0.5 },
-            { frame: 135, scale: 1.05, focusX: 0.48, focusY: 0.48 },
-            { frame: 195, scale: 1.36, focusX: 0.34, focusY: 0.65 },
-            { frame: 315, scale: 1.36, focusX: 0.34, focusY: 0.65 },
-            { frame: 375, scale: 1.34, focusX: 0.74, focusY: 0.32 },
-            { frame: 558, scale: 1.24, focusX: 0.64, focusY: 0.42 },
+            { frame: 180, scale: 1.02, focusX: 0.56, focusY: 0.52 },
+            { frame: 320, scale: 1.02, focusX: 0.52, focusY: 0.48 },
+            { frame: 558, scale: 1.0, focusX: 0.5, focusY: 0.5 },
           ]}
-          spotlights={[
-            {
-              id: 'live-host-badge',
-              startFrame: 20,
-              endFrame: 155,
-              leftPct: 10.6,
-              topPct: 11.4,
-              widthPct: 14.2,
-              heightPct: 5.0,
-              label: 'Người dẫn AI phát trực tiếp',
-              labelPosition: 'bottom',
-              color: 'red',
-            },
-            {
-              id: 'ocop-product-card',
-              startFrame: 155,
-              endFrame: 335,
-              leftPct: 10.0,
-              topPct: 60.2,
-              widthPct: 45.4,
-              heightPct: 12.2,
-              label: 'Mứt Mận Mường Lát · OCOP đã xác minh',
-              color: 'green',
-            },
-            {
-              id: 'viewer-question',
-              startFrame: 335,
-              endFrame: 545,
-              leftPct: 58.2,
-              topPct: 16.8,
-              widthPct: 30.2,
-              heightPct: 10.2,
-              label: 'Câu hỏi thực tế từ người xem',
-              color: 'gold',
-            },
-          ]}
-        />
+        >
+          {/* Phase A: Verifying badge over bottom of presenter video pane (leaves OCOP card & chat untouched) */}
+          {verifyOverlayOpacity > 0.02 ? (
+            <div
+              style={{
+                position: 'absolute',
+                left: '11.4%',
+                top: '46.5%',
+                width: '45.5%',
+                display: 'flex',
+                justifyContent: 'center',
+                opacity: verifyOverlayOpacity,
+                pointerEvents: 'none',
+              }}
+            >
+              <div
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 9,
+                  padding: '9px 18px',
+                  borderRadius: 999,
+                  backgroundColor: 'rgba(18, 15, 13, 0.92)',
+                  border: `1.5px solid ${THEME.verifiedGreen}`,
+                  boxShadow: '0 12px 30px rgba(0, 0, 0, 0.6)',
+                  fontFamily: FONT_BODY,
+                  fontSize: 13.5,
+                  fontWeight: 700,
+                  color: THEME.verifiedGreen,
+                }}
+              >
+                <CheckCircleIcon size={17} color={THEME.verifiedGreen} />
+                <span>
+                  Đang kiểm chứng hồ sơ ML-001 · OCOP đã xác minh
+                </span>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Phase B: AI Verified Answer Caption + Equalizer over bottom of presenter video pane */}
+          {replyOverlayOpacity > 0.02 ? (
+            <div
+              style={{
+                position: 'absolute',
+                left: '11.4%',
+                bottom: '42.2%',
+                width: '45.5%',
+                opacity: replyOverlayOpacity,
+                transform: `translateY(${replyOverlayY}px)`,
+                pointerEvents: 'none',
+              }}
+            >
+              <div
+                style={{
+                  backgroundColor: 'rgba(18, 15, 13, 0.93)',
+                  border: `1.5px solid ${THEME.gold}`,
+                  borderRadius: 14,
+                  padding: '11px 14px',
+                  boxShadow:
+                    '0 18px 40px rgba(0, 0, 0, 0.65), 0 0 24px rgba(230, 196, 133, 0.16)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    {/* Animated Audio Waveform */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-end',
+                        gap: 2.5,
+                        height: 15,
+                      }}
+                    >
+                      {BAR_HEIGHTS.map((base, idx) => {
+                        const wave =
+                          0.35 +
+                          0.65 *
+                            Math.abs(Math.sin(frame * 0.35 + idx * 0.9));
+                        const h = Math.max(3, Math.round(15 * base * wave));
+                        return (
+                          <span
+                            key={idx}
+                            style={{
+                              width: 2.5,
+                              height: h,
+                              borderRadius: 99,
+                              backgroundColor: THEME.gold,
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+                    <span
+                      style={{
+                        fontFamily: FONT_BODY,
+                        fontSize: 11,
+                        fontWeight: 700,
+                        letterSpacing: '0.08em',
+                        color: THEME.gold,
+                      }}
+                    >
+                      AI PRESENTER TRẢ LỜI · MINH ANH
+                    </span>
+                  </div>
+
+                  <span
+                    style={{
+                      fontFamily: FONT_BODY,
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: THEME.verifiedGreen,
+                      backgroundColor: 'rgba(34, 197, 94, 0.14)',
+                      border: '1px solid rgba(34, 197, 94, 0.4)',
+                      borderRadius: 999,
+                      padding: '2px 8px',
+                    }}
+                  >
+                    Nguồn: ML-001 · Đã duyệt
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    fontFamily: FONT_BODY,
+                    fontSize: 13.5,
+                    fontWeight: 500,
+                    lineHeight: 1.42,
+                    color: THEME.textPrimary,
+                  }}
+                >
+                  “{visibleReplyText}”
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </BrowserShowcase>
       </div>
 
       {/* Bottom 4-Step Pipeline Dock */}
@@ -199,13 +365,12 @@ export const Scene3LiveRoom: React.FC = () => {
           backgroundColor: THEME.surface,
           border: `1.5px solid ${THEME.border}`,
           borderRadius: 20,
-          padding: '18px 22px',
+          padding: '16px 22px',
           display: 'flex',
           flexDirection: 'column',
-          gap: 14,
+          gap: 12,
         }}
       >
-        {/* Animated horizontal progress line */}
         <div
           style={{
             position: 'relative',
@@ -231,10 +396,10 @@ export const Scene3LiveRoom: React.FC = () => {
             gap: 16,
           }}
         >
-          {PIPELINE_STEPS.map((item, idx) => {
+          {pipelineSteps.map((item, idx) => {
             const nextStart =
-              idx < PIPELINE_STEPS.length - 1
-                ? PIPELINE_STEPS[idx + 1].startFrame
+              idx < pipelineSteps.length - 1
+                ? pipelineSteps[idx + 1].startFrame
                 : 9999;
             const isStarted = frame >= item.startFrame;
             const isActive = frame >= item.startFrame && frame < nextStart;
@@ -261,7 +426,7 @@ export const Scene3LiveRoom: React.FC = () => {
                         : THEME.border
                   }`,
                   borderRadius: 14,
-                  padding: '14px 16px',
+                  padding: '13px 16px',
                   opacity: isStarted
                     ? interpolate(localProgress, [0, 1], [0.55, 1], {
                         extrapolateLeft: 'clamp',
@@ -284,9 +449,7 @@ export const Scene3LiveRoom: React.FC = () => {
                     width: 38,
                     height: 38,
                     borderRadius: 10,
-                    backgroundColor: isActive
-                      ? THEME.gold
-                      : THEME.goldSoft,
+                    backgroundColor: isActive ? THEME.gold : THEME.goldSoft,
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
