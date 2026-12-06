@@ -1,0 +1,28 @@
+{
+  "name": "hostra-p-innovation-2027-video",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "remotion studio",
+    "build": "remotion bundle",
+    "typecheck": "tsc --noEmit",
+    "measure-audio": "node scripts/measure-audio.mjs",
+    "record-clips": "node scripts/record-web-clips.mjs",
+    "render": "remotion render HostraDemo out/HOSTRA_AI_Demo_PInnovation2027.mp4 --codec=h264 --crf=18",
+    "render:v02": "remotion render HostraDemo out/HOSTRA_AI_Demo_PInnovation2027_v02.mp4 --codec=h264 --crf=18"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.548",
+    "@remotion/google-fonts": "^4.0.548",
+    "@remotion/media": "^4.0.548",
+    "@remotion/transitions": "^4.0.548",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "^4.0.548"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "typescript": "^7.0.2"
+  }
+}
