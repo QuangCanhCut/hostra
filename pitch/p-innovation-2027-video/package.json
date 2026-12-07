@@ -8,9 +8,11 @@
     "build": "remotion bundle",
     "typecheck": "tsc --noEmit",
     "measure-audio": "node scripts/measure-audio.mjs",
+    "generate-voiceover": "node scripts/generate-voiceover.mjs",
     "record-clips": "node scripts/record-web-clips.mjs",
     "render": "remotion render HostraDemo out/HOSTRA_AI_Demo_PInnovation2027.mp4 --codec=h264 --crf=18",
-    "render:v02": "remotion render HostraDemo out/HOSTRA_AI_Demo_PInnovation2027_v02.mp4 --codec=h264 --crf=18"
+    "render:v02": "remotion render HostraDemo out/HOSTRA_AI_Demo_PInnovation2027_v02.mp4 --codec=h264 --crf=18",
+    "render:v03": "remotion render HostraDemo out/HOSTRA_AI_Demo_PInnovation2027_v03.mp4 --codec=h264 --crf=18"
   },
   "dependencies": {
     "@remotion/cli": "^4.0.548",
@@ -23,6 +25,7 @@
   },
   "devDependencies": {
     "@types/react": "^19.3.3",
+    "msedge-tts": "^2.1.1",
     "typescript": "^7.0.2"
   }
 }
