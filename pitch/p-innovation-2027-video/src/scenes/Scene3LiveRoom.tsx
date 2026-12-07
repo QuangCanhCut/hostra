@@ -9,6 +9,12 @@ import {
 import { FONT_BODY, FONT_DISPLAY } from '../config/fonts';
 import { RECORDINGS_META } from '../config/recordingsMeta';
 import { THEME } from '../config/theme';
+import {
+  SCENE_1_FRAMES,
+  SCENE_2_FRAMES,
+  TRANSITION_FRAMES,
+} from '../config/timeline';
+import { AI_REPLY_VOICE } from '../config/voiceMeta';
 import { BrowserShowcase } from '../components/BrowserShowcase';
 import { LivePulseBadge } from '../components/LivePulseBadge';
 import {
@@ -20,19 +26,28 @@ import {
 } from '../components/Icons';
 
 const AI_REPLY_TEXT =
-  'Chào Minh Anh! Mứt Mận Mường Lát ML-001 đã xác minh OCOP, túi 500g hút chân không giá 118.000đ, bảo quản nơi khô ráo thoáng mát theo thông tin đã công bố.';
+  'Chào Minh Anh! Mứt Mận Mường Lát ML-001 đã xác minh OCOP, túi 500g giá 118.000đ, bảo quản nơi khô ráo thoáng mát.';
 const AI_REPLY_WORDS = AI_REPLY_TEXT.split(' ');
 
 const BAR_HEIGHTS = [0.45, 0.85, 0.65, 1.0, 0.72, 0.92, 0.55] as const;
+
+const SCENE_3_GLOBAL_START =
+  SCENE_1_FRAMES + SCENE_2_FRAMES - 2 * TRANSITION_FRAMES;
 
 export const Scene3LiveRoom: React.FC = () => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
 
   const commentSentFrame = Math.round(RECORDINGS_META.s3.commentSentSec * fps); // ~252
-  const verifyStartFrame = commentSentFrame + 8; // ~260
-  const replyStartFrame = commentSentFrame + 56; // ~308
-  const lipsyncStartFrame = commentSentFrame + 146; // ~398
+  const verifyStartFrame = commentSentFrame + 6; // ~258
+  const replyStartFrame = Math.max(
+    verifyStartFrame + 24,
+    AI_REPLY_VOICE.fromFrame - SCENE_3_GLOBAL_START,
+  ); // 969 - 681 = 288
+  const replyEndFrame = replyStartFrame + AI_REPLY_VOICE.durationFrames; // 288 + 243 = 531
+  const lipsyncStartFrame = replyStartFrame + 95; // ~383
+
+  const isAiSpeaking = frame >= replyStartFrame && frame <= replyEndFrame;
 
   const pipelineSteps = [
     {
@@ -85,21 +100,26 @@ export const Scene3LiveRoom: React.FC = () => {
   // Phase A: Verification pill inside presenter stage
   const verifyOverlayOpacity = interpolate(
     frame,
-    [verifyStartFrame, verifyStartFrame + 12, replyStartFrame - 8, replyStartFrame + 6],
+    [
+      verifyStartFrame,
+      verifyStartFrame + 10,
+      replyStartFrame - 8,
+      replyStartFrame + 4,
+    ],
     [0, 1, 1, 0],
     { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
   );
 
-  // Phase B: AI Verified Answer Caption Bar inside presenter stage
+  // Phase B: AI Verified Answer Caption Bar synced to AI_REPLY_VOICE
   const replyOverlayOpacity = interpolate(
     frame,
-    [replyStartFrame, replyStartFrame + 16],
+    [replyStartFrame, replyStartFrame + 14],
     [0, 1],
     { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
   );
   const replyOverlayY = interpolate(
     frame,
-    [replyStartFrame, replyStartFrame + 18],
+    [replyStartFrame, replyStartFrame + 16],
     [14, 0],
     {
       extrapolateLeft: 'clamp',
@@ -111,7 +131,7 @@ export const Scene3LiveRoom: React.FC = () => {
   const visibleWordCount = Math.floor(
     interpolate(
       frame,
-      [replyStartFrame + 6, replyStartFrame + 175],
+      [replyStartFrame + 6, replyEndFrame - 14],
       [2, AI_REPLY_WORDS.length],
       { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
     ),
@@ -205,7 +225,7 @@ export const Scene3LiveRoom: React.FC = () => {
             { frame: 558, scale: 1.0, focusX: 0.5, focusY: 0.5 },
           ]}
         >
-          {/* Phase A: Verifying badge over bottom of presenter video pane (leaves OCOP card & chat untouched) */}
+          {/* Phase A: Verifying badge over bottom of presenter video pane */}
           {verifyOverlayOpacity > 0.02 ? (
             <div
               style={{
@@ -243,7 +263,7 @@ export const Scene3LiveRoom: React.FC = () => {
             </div>
           ) : null}
 
-          {/* Phase B: AI Verified Answer Caption + Equalizer over bottom of presenter video pane */}
+          {/* Phase B: AI Verified Answer Caption + Equalizer synced to AI Linh voice */}
           {replyOverlayOpacity > 0.02 ? (
             <div
               style={{
@@ -294,10 +314,11 @@ export const Scene3LiveRoom: React.FC = () => {
                       }}
                     >
                       {BAR_HEIGHTS.map((base, idx) => {
-                        const wave =
-                          0.35 +
-                          0.65 *
-                            Math.abs(Math.sin(frame * 0.35 + idx * 0.9));
+                        const wave = isAiSpeaking
+                          ? 0.35 +
+                            0.65 *
+                              Math.abs(Math.sin(frame * 0.42 + idx * 0.9))
+                          : 0.22;
                         const h = Math.max(3, Math.round(15 * base * wave));
                         return (
                           <span
@@ -321,7 +342,7 @@ export const Scene3LiveRoom: React.FC = () => {
                         color: THEME.gold,
                       }}
                     >
-                      AI PRESENTER TRẢ LỜI · MINH ANH
+                      AI PRESENTER LINH TRẢ LỜI · MINH ANH
                     </span>
                   </div>
 

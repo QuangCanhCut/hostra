@@ -22,3 +22,8 @@ export const THEME = {
 export const AUDIO_VOLUME = 1.0;
 export const AUDIO_FADE_IN_SEC = 0.5;
 export const AUDIO_FADE_OUT_SEC = 1.5;
+
+export const BGM_IDLE_VOLUME = 0.52;
+export const BGM_DUCK_VOLUME = 0.16;
+export const VOICEOVER_VOLUME = 1.0;
+export const AI_REPLY_VOLUME = 1.0;
