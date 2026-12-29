@@ -23,6 +23,7 @@ docs/
 ├── product/                          # Tổng quan sản phẩm, phạm vi, hành trình người dùng
 │
 ├── 01-solution-architecture/         # Giai đoạn 01 — kiến trúc giải pháp
+│   ├── diagrams/                     # Sơ đồ kiến trúc hệ thống và luồng dữ liệu (.drawio, ảnh xuất)
 │   └── archive/                      # Các phiên bản kiến trúc đã được thay thế
 │
 ├── 02-risk-assessment/               # Giai đoạn 02 — rủi ro kiến trúc/kỹ thuật
@@ -83,6 +84,9 @@ Cùng một quyết định có thể được liên kết từ cả hai nơi, n
 | --- | --- | --- | --- |
 | `HOSTRA_AI_Project_Overview_Proposal_v1.0.docx` | v1.0 | `product/` | **Cần được điều chỉnh cho phù hợp** với các quyết định mới hơn về tạo người dẫn và MVP OCOP |
 | `HOSTRA_AI_Solution_Architecture_Baseline_v1.2.docx` | v1.2 | `01-solution-architecture/` | Đường cơ sở kiến trúc đang được sử dụng hiện tại, phù hợp với Giai đoạn 03; đang chờ xác thực công nghệ PoC |
+| `HOSTRA_AI_So_do_01_02.drawio` | — | `01-solution-architecture/diagrams/` | File nguồn Draw.io cho Sơ đồ 01 và Sơ đồ 02; minh họa theo Baseline v1.2 (các công nghệ PoC vẫn ở trạng thái `SELECTED FOR PoC`) |
+| `01-livestream-product-overview.jpg` | — | `01-solution-architecture/diagrams/` | Ảnh xuất Sơ đồ 01: tổng quan một phiên livestream với HOSTRA AI (minh họa theo Baseline v1.2) |
+| `02-mvp-system-architecture-data-flow.jpg` | — | `01-solution-architecture/diagrams/` | Ảnh xuất Sơ đồ 02: kiến trúc hệ thống MVP và luồng dữ liệu (minh họa theo Baseline v1.2; các công nghệ PoC vẫn ở trạng thái `SELECTED FOR PoC`) |
 | `HOSTRA_AI_Technical_Risk_Assessment_v1.1.docx` | v1.1 | `02-risk-assessment/` | Bản dự thảo rà soát rủi ro phù hợp với Giai đoạn 03; các rủi ro vẫn còn bỏ ngỏ trong khi chờ bằng chứng |
 | `HOSTRA_AI_Technical_Research_and_PoC_Plan_v1.0.docx` | v1.0 | `03-technical-research/` | Sổ tay nghiên cứu và P01–P13 **SELECTED FOR PoC**, chưa được xác thực |
 
