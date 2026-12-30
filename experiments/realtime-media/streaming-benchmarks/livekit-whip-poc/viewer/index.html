@@ -38,7 +38,7 @@
         room = new Room();
         room.on(RoomEvent.TrackSubscribed, (track) => {
           if (track.kind === "video") track.attach(video);
-          else if (track.kind === "audio") track.attach();
+          else if (track.kind === "audio") {\n            const audioElement = track.attach();\n            audioElement.autoplay = true;\n            audioElement.style.display = "none";\n            document.body.appendChild(audioElement);\n          }
         });
         room.on(RoomEvent.Disconnected, () => status.textContent = "Disconnected.");
         await room.connect(url, token);
