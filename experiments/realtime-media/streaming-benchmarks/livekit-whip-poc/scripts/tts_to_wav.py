@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 
 
 def main() -> int:
-    load_dotenv()
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
     parser.add_argument("--text", default=os.getenv("TTS_TEXT", "Xin chào từ HOSTRA AI."))
