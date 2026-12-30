@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 import sys
 
 from dotenv import load_dotenv
@@ -12,7 +13,7 @@ from livekit import api
 
 
 def main() -> int:
-    load_dotenv()
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     parser = argparse.ArgumentParser()
     parser.add_argument("--room", default="hostra-p01-test")
     parser.add_argument("--identity", default="hostra-p01-viewer")
