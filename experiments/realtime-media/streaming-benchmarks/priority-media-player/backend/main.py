@@ -85,8 +85,10 @@ class PlaybackEngine:
         with self.lock:
             if self.running:
                 return self.status()
+            if self.worker and self.worker.is_alive():
+                raise RuntimeError("Phiên phát trước đang dừng. Đợi một chút rồi nhấn START lại.")
             self.script_queue = deque(clips)
-            self.priority_queue.clear()
+            # Preserve priority clips queued before START.
             self.stop_requested = False
             self.running = True
             self.last_error = None
