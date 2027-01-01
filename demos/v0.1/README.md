@@ -17,6 +17,8 @@ Tích hợp TikTok Shop, Shopee, tạo video, TTS hay lip-sync trong thời gian
 
 ## Cấu trúc trong `demos/v0.1/`
 
+Xem [hướng dẫn cấu trúc thư mục](docs/guides/folder-structure.md) để tìm nơi lưu từng loại tệp và theo dõi ví dụ người xem hỏi giá khi AI Presenter đang nói.
+
 | Thư mục | Vai trò |
 | --- | --- |
 | `docs/` | Mục lục, kiến trúc, quyết định, lịch sử, hướng dẫn và đặc tả. |

@@ -6,6 +6,7 @@ Mỗi Lightweight ADR giải thích một quyết định quan trọng, lý do v
 | --- | --- | --- | --- |
 | ADR-001 | [Repository Strategy](001-repository-strategy.md) | 2027-01-02 | ACCEPTED |
 | ADR-002 | [Documentation Strategy](002-documentation-strategy.md) | 2027-01-02 | ACCEPTED |
+| ADR-003 | [Git Branching Strategy](003-git-branching-strategy.md) | 2027-01-02 | ACCEPTED |
 
 ## Cách ghi nhận
 

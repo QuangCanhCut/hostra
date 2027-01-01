@@ -7,6 +7,7 @@
 1. Đọc chỉ dẫn ở gốc, sau đó đọc tệp này và mục lục tài liệu demo.
 2. Xác định Step được giao. Đọc đặc tả, ADR, tài liệu kiến trúc và nhật ký gần nhất liên quan. Chỉ đọc phần cần thiết.
 3. Kiểm tra `git branch --show-current`, `git status -sb` và các thay đổi staged, unstaged, untracked. Xác định danh sách tệp được phép sửa trước khi làm.
+4. Đối với nhiệm vụ demo tiếp theo, làm theo [ADR-003](docs/decisions/003-git-branching-strategy.md) và [quy ước Git](docs/guides/coding-conventions.md). Đồng bộ `demo/v0.1`, chỉ tạo branch khi bắt đầu nhiệm vụ và mở PR về `demo/v0.1`. Project Leader review và nghiệm thu trước khi merge. Giữ nguyên tên, mục đích các research branch. Step 00 Revision 01 được phép commit và push trực tiếp lên nhánh tích hợp theo yêu cầu.
 
 ## Trong khi thực hiện
 

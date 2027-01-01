@@ -1,6 +1,6 @@
 # HOSTRA AI Demo v0.1 — Quy ước làm việc
 
-Áp dụng [chỉ dẫn gốc](../../../../AGENTS.md) và [chỉ dẫn demo](../../AGENTS.md). Các đề xuất bên dưới cần được nhóm xác nhận.
+Áp dụng [chỉ dẫn gốc](../../../../AGENTS.md) và [chỉ dẫn demo](../../AGENTS.md). Quy ước Git dưới đây đã được Project Leader xác nhận trong [ADR-003](../decisions/003-git-branching-strategy.md).
 
 ## Tổ chức và sở hữu
 
@@ -10,13 +10,55 @@
 
 ## Git và review
 
-Kiểm tra nhánh, trạng thái và diff trước khi sửa và trước khi commit. Chỉ stage tệp đúng nhiệm vụ. Nhánh tích hợp là `demo/v0.1`. Giữ riêng các nhánh nghiên cứu. Không tự merge vào `main`.
+Nhánh tích hợp là `demo/v0.1`. Kiểm tra nhánh, trạng thái và diff trước khi sửa và trước khi commit. Chỉ stage tệp đúng nhiệm vụ.
 
-**PROPOSED** cho các Step sau, dựa trên lịch sử Git hiện có.
+### Đặt tên branch
 
-- Nhánh công việc khi cần dùng `feat/<short-name>` hoặc `fix/<short-name>`.
-- Commit theo `type(scope): summary`, ví dụ `docs(demo): update setup guide`.
-- PR tích hợp hướng tới `demo/v0.1`. Nêu Step, phạm vi, ảnh hưởng đến contract, rủi ro, kiểm thử và liên kết báo cáo. Mời người phụ trách module liên quan review.
+| Loại công việc | Mẫu tên |
+| --- | --- |
+| Tính năng | `feat/demo-<short-name>` |
+| Sửa lỗi | `fix/demo-<short-name>` |
+| Tài liệu | `docs/demo-<short-name>` |
+| Kiểm thử | `test/demo-<short-name>` |
+| Tái cấu trúc | `refactor/demo-<short-name>` |
+| Bảo trì | `chore/demo-<short-name>` |
+
+Mỗi branch tập trung vào một phạm vi. Chỉ tạo branch tương ứng khi bắt đầu nhiệm vụ. Danh sách sau là mapping dự kiến.
+
+| Phạm vi | Branch dự kiến |
+| --- | --- |
+| Kiến trúc | `docs/demo-architecture` |
+| Data Contract | `feat/demo-contracts` |
+| Backend | `feat/demo-backend` |
+| Điều phối | `feat/demo-orchestrator` |
+| Điều khiển media | `feat/demo-media-controller` |
+| Phát GStreamer | `feat/demo-gstreamer` |
+| Truyền tải LiveKit | `feat/demo-livekit` |
+| Frontend | `feat/demo-frontend` |
+| Xử lý bình luận | `feat/demo-comment-processing` |
+
+### Quy trình Git
+
+1. Kiểm tra và bảo toàn thay đổi chưa commit. Đồng bộ `demo/v0.1` với `origin/demo/v0.1` trước khi tạo branch công việc.
+2. Tách branch công việc từ `demo/v0.1` đã đồng bộ, đặt tên theo bảng trên.
+3. Giới hạn thay đổi theo nhiệm vụ, kiểm tra diff, chạy kiểm thử phù hợp và cập nhật tài liệu.
+4. Tạo Pull Request về `demo/v0.1`, nêu Step, phạm vi, ảnh hưởng đến contract, rủi ro, kiểm thử và liên kết báo cáo. Không tự động tạo PR về `main`.
+5. Project Leader review và nghiệm thu trước khi merge. Không tự động merge research branch vào demo hoặc toàn bộ demo vào `main`. Giữ nguyên tên và mục đích của các research branch hiện tại.
+
+Revision 01 của Step 00 được người giao việc cho phép commit và push trực tiếp lên `demo/v0.1`, gồm phần tài liệu local chưa commit. Quyền này chỉ áp dụng cho đợt hoàn thiện đó.
+
+### Commit
+
+Dùng Conventional Commits với dạng `type(scope): summary`. Scope thể hiện phần thay đổi như `demo` hoặc `media`.
+
+```text
+feat(demo): implement comment processing
+feat(media): implement continuous gstreamer playout
+docs(demo): update solution architecture
+fix(demo): resolve playback interruption
+test(demo): add integration tests
+chore(demo): update workspace configuration
+```
 
 ## Secrets và media
 

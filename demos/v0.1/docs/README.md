@@ -6,11 +6,11 @@
 
 ## 2. Trạng thái phát triển hiện tại
 
-Step 00 đã khởi tạo workspace và đang chờ Project Leader nghiệm thu. Chưa có runtime hoàn chỉnh, Data Contract được duyệt hoặc livestream end-to-end. Trạng thái trong bảng phản ánh kết quả thực hiện từng Step.
+Các hạng mục chính của Step 00 đã được Tech Lead nghiệm thu theo thông tin người giao việc. Phần hoàn thiện Revision 01 về tài liệu và quy trình Git đang chờ Tech Lead nghiệm thu. Step 00 giữ trạng thái READY FOR REVIEW. Chưa có runtime hoàn chỉnh, Data Contract được duyệt hoặc livestream end-to-end.
 
 | Step | Name | Status | Specification | Report |
 | --- | --- | --- | --- | --- |
-| 00 | Repository Initialization | READY FOR REVIEW | [Đặc tả](specs/step-00-initialization.md) | [Báo cáo](changes/2027-01-02-step-00-initialization.md) |
+| 00 | Repository Initialization | READY FOR REVIEW | [Đặc tả](specs/step-00-initialization.md) | [Revision 01](changes/2027-01-02-step-00-rev-01-documentation-and-git-workflow.md) |
 | 01 | Demo Solution Architecture | PLANNED | — | — |
 | 02 | Data Contract Design | PLANNED | — | — |
 | 03 | Mock Data & Assets | PLANNED | — | — |
@@ -22,7 +22,7 @@ Step 00 đã khởi tạo workspace và đang chờ Project Leader nghiệm thu.
 
 ## 3. Quick Navigation
 
-[Bắt đầu](guides/setup.md) · [Chỉ dẫn Agent](../AGENTS.md) · [Quyết định](decisions/README.md) · [Thay đổi](changes/changelog.md) · [Đặc tả](specs/README.md)
+[Bắt đầu](guides/setup.md) · [Cấu trúc thư mục](guides/folder-structure.md) · [Chỉ dẫn Agent](../AGENTS.md) · [Quyết định](decisions/README.md) · [Thay đổi](changes/changelog.md) · [Đặc tả](specs/README.md)
 
 ## 4. Documentation Map
 
@@ -35,10 +35,14 @@ Step 00 đã khởi tạo workspace và đang chờ Project Leader nghiệm thu.
 | [Danh mục ADR](decisions/README.md) | Mẫu và vòng đời quyết định | Hiện hành | Khi tra cứu hoặc lập ADR |
 | [ADR-001](decisions/001-repository-strategy.md) | Chiến lược repository | ACCEPTED | Khi chọn nhánh hay vị trí module |
 | [ADR-002](decisions/002-documentation-strategy.md) | Chiến lược tài liệu | ACCEPTED | Khi ghi nhận thay đổi |
+| [ADR-003](decisions/003-git-branching-strategy.md) | Branch, commit và quy trình review demo | ACCEPTED | Trước khi bắt đầu nhiệm vụ |
 | [Changelog](changes/changelog.md) | Lịch sử tóm tắt | Hiện hành | Khi tiếp nhận công việc |
 | [Báo cáo Step 00](changes/2027-01-02-step-00-initialization.md) | Danh sách tệp, kiểm tra và checklist | READY FOR REVIEW | Khi nghiệm thu |
+| [Nhật ký hướng dẫn thư mục](changes/2027-01-02-step-00-rev-01-folder-structure.md) | Kiểm tra phạm vi hướng dẫn thư mục | READY FOR REVIEW | Khi rà soát tài liệu bổ sung |
+| [Báo cáo Revision 01](changes/2027-01-02-step-00-rev-01-documentation-and-git-workflow.md) | Hai issue về thư mục và quy trình Git | READY FOR REVIEW | Khi nghiệm thu Revision 01 |
 | [Thiết lập](guides/setup.md) | Lấy nhánh tích hợp | Step 00 | Trước khi làm việc |
-| [Quy ước](guides/coding-conventions.md) | Git, media và báo cáo | Có mục PROPOSED | Trước khi sửa và bàn giao |
+| [Cấu trúc thư mục](guides/folder-structure.md) | Cây thư mục, nhiệm vụ và ví dụ hỏi giá | Step 00 | Khi tìm hoặc đặt tệp |
+| [Quy ước](guides/coding-conventions.md) | Git, media và báo cáo | Git đã duyệt theo ADR-003 | Trước khi sửa và bàn giao |
 | [Danh mục đặc tả](specs/README.md) | Mẫu và quy trình duyệt | Hiện hành | Khi lập kế hoạch |
 | [Đặc tả Step 00](specs/step-00-initialization.md) | Phạm vi và tiêu chí | READY FOR REVIEW | Khi đối chiếu bàn giao |
 
@@ -48,7 +52,7 @@ Step 00 đã khởi tạo workspace và đang chờ Project Leader nghiệm thu.
 
 ## 6. Architecture Decision Records
 
-Tra [danh mục ADR](decisions/README.md) trước khi đề xuất thay đổi. Hai quyết định đã duyệt chỉ áp dụng cho cách quản lý repository và tài liệu.
+Tra [danh mục ADR](decisions/README.md) trước khi đề xuất thay đổi. Ba quyết định đã duyệt áp dụng cho repository, tài liệu và quy trình Git. [ADR-003](decisions/003-git-branching-strategy.md) quy định nhánh công việc tách từ `demo/v0.1` đã đồng bộ, PR về `demo/v0.1` và Project Leader review, nghiệm thu trước merge.
 
 ## 7. Changes & Session Logs
 
@@ -56,7 +60,7 @@ Từ [Changelog](changes/changelog.md), chọn nhật ký theo ngày và Step đ
 
 ## 8. Development Guides
 
-[Thiết lập](guides/setup.md) dành cho bản clone mới và bản có sẵn. [Quy ước làm việc](guides/coding-conventions.md) nêu cách chia phạm vi, kiểm tra và báo cáo.
+[Thiết lập](guides/setup.md) dành cho bản clone mới và bản có sẵn. [Cấu trúc thư mục](guides/folder-structure.md) giải thích nơi lưu dữ liệu, kịch bản, media và kết quả kiểm thử. [Quy ước làm việc](guides/coding-conventions.md) nêu cách chia phạm vi, kiểm tra và báo cáo.
 
 ## 9. Specifications & Tasks
 
@@ -72,4 +76,4 @@ Cập nhật đặc tả và checklist, ghi quyết định theo đúng trạng 
 
 ## 12. Công việc tiếp theo
 
-Project Leader xem xét [báo cáo Step 00](changes/2027-01-02-step-00-initialization.md). Sau nghiệm thu và khi được giao, Step 01 sẽ làm rõ các câu hỏi kiến trúc.
+Tech Lead xem xét [báo cáo Revision 01](changes/2027-01-02-step-00-rev-01-documentation-and-git-workflow.md). Sau nghiệm thu và khi được giao, Step 01 sẽ làm rõ các câu hỏi kiến trúc.
