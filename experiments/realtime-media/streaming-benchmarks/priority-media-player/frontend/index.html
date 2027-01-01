@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/><title>HOSTRA · Media Control</title><link rel="stylesheet" href="/styles.css"/></head>
+<body><main class="shell">
+<header class="topbar"><div class="brand"><span class="brand-mark">H</span><div><strong>HOSTRA</strong><small>MEDIA CONTROL</small></div></div><div class="connection"><span class="dot" id="connection-dot"></span><span id="connection-text">Đang kết nối backend…</span></div></header>
+<section class="heading"><div><p class="eyebrow">PLAYOUT WORKSPACE</p><h1>Điều khiển nội dung phát</h1><p class="sub">Một luồng phát chính · Ba nhóm nội dung · Hàng đợi ưu tiên</p></div><div class="root-path"><span>MEDIA LIBRARY</span><code id="media-root">Đang đọc thư mục…</code></div></section>
+<section class="layout"><div class="main-column">
+<article class="panel preview-panel"><div class="panel-head"><div><span class="eyebrow">PLAYBACK STATUS</span><h2>Trạng thái phát</h2></div><span class="state-pill idle" id="play-state">STOPPED</span></div>
+<div class="preview"><div class="preview-icon">▶</div><strong id="current-name">Chưa có video đang phát</strong><span id="current-category">Nhấn START để chạy kịch bản</span></div>
+<div class="stats"><div><span>Đã phát</span><strong id="completed">0</strong></div><div><span>Kịch bản còn lại</span><strong id="script-remaining">0</strong></div><div><span>Video ưu tiên chờ</span><strong id="priority-count">0</strong></div></div>
+<div class="controls"><button class="btn btn-start" id="start">▶ START</button><button class="btn btn-skip" id="skip">Bỏ qua video</button><button class="btn btn-stop" id="stop">■ STOP</button></div>
+<p class="notice">MVP phát từng clip hoàn chỉnh. Lệnh ưu tiên được xử lý tại ranh giới giữa hai clip.</p><p class="error" id="error" hidden></p></article>
+<article class="panel"><div class="panel-head"><div><span class="eyebrow">PRIORITY QUEUE</span><h2>Hàng đợi ưu tiên</h2></div><span class="muted">Ưu tiên cao chạy trước</span></div><div id="priority-list" class="queue-empty">Chưa có video ưu tiên.</div></article>
+</div><aside class="panel library-panel"><div class="panel-head"><div><span class="eyebrow">MEDIA LIBRARY</span><h2>Thư viện video</h2></div><button class="icon-btn" id="refresh" title="Quét lại">↻</button></div><div id="library"></div><div class="legend"><span><i class="legend-dot script"></i>Kịch bản tự chạy</span><span><i class="legend-dot priority"></i>Chờ lệnh ưu tiên</span></div></aside></section>
+<footer>HOSTRA MEDIA PLAYER <span>LOCAL MVP · GSTREAMER</span></footer></main><script src="/app.js"></script></body></html>
