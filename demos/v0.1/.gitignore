@@ -1,0 +1,38 @@
+# Môi trường cục bộ
+.env
+.env.*
+!.env.example
+
+# Đầu ra cục bộ, giữ đường dẫn đến các tệp đánh dấu
+/artifacts/**
+!/artifacts/**/
+!/artifacts/**/.gitkeep
+
+# Media gốc, riêng tư và tự sinh. Chỉ lưu tệp đánh dấu và manifest an toàn.
+/assets/**
+!/assets/**/
+!/assets/**/.gitkeep
+!/assets/**/manifest.json
+!/assets/**/manifest.yaml
+!/assets/**/manifest.yml
+
+# Giữ bí mật kể cả khi tên tệp khớp với ngoại lệ manifest
+secrets/
+.secrets/
+*.secret
+*.key
+*.pem
+*.p12
+credentials.json
+secrets.json
+
+# Tệp tạm, nhật ký và bộ nhớ đệm
+*.tmp
+*.temp
+*.log
+*.swp
+*~
+tmp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
